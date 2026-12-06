@@ -32,6 +32,23 @@ class MaxDevice(object):
         self.serial = None
         self.battery = None
         self.programme = None
+        self.reported = False
+        self.link_error = None
+        self.panel_locked = None
+        self.firmware_version = None
+        self.holiday_until = None
+        self.temperature_reported_at = None
+        self.settings = {}
+        self.valve_config = None
+
+    @property
+    def model_name(self):
+        return {
+            MAX_THERMOSTAT: "Radiator Thermostat",
+            MAX_THERMOSTAT_PLUS: "Radiator Thermostat+",
+            MAX_WALL_THERMOSTAT: "Wall Thermostat",
+            MAX_WINDOW_SHUTTER: "Window Contact",
+        }.get(self.type, "MAX! Device")
 
     def is_thermostat(self):
         return self.type in (MAX_THERMOSTAT, MAX_THERMOSTAT_PLUS)

@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime
+from math import isfinite
 import json
 import logging
 import struct
@@ -9,6 +10,7 @@ from .device import (
     MAX_CUBE,
     MAX_DEVICE_MODE_AUTOMATIC,
     MAX_DEVICE_MODE_MANUAL,
+    MAX_DEVICE_MODE_VACATION,
     MAX_THERMOSTAT,
     MAX_THERMOSTAT_PLUS,
     MAX_WALL_THERMOSTAT,
@@ -30,6 +32,7 @@ RF_FLAG_IS_ROOM = "04"
 RF_FLAG_IS_DEVICE = "00"
 RF_NULL_ADDRESS = "000000"
 DEFAULT_PORT = 62910
+BOOST_DURATIONS = (0, 5, 10, 15, 20, 25, 30, 60)
 DAYS = [
     "saturday",
     "sunday",
@@ -38,8 +41,6 @@ DAYS = [
     "wednesday",
     "thursday",
     "friday",
-    "saturday",
-    "sunday",
 ]
 
 
@@ -49,17 +50,28 @@ class MaxCube(MaxDevice):
         host: str,
         port: int = DEFAULT_PORT,
         now: Callable[[], datetime] = datetime.now,
+        *,
+        persistent: bool = True,
     ):
         super(MaxCube, self).__init__()
         self.__commander = Commander(host, port)
+        self.use_persistent_connection = persistent
         self.name = "Cube"
         self.type = MAX_CUBE
         self.firmware_version = None
+        self.duty_cycle = None
+        self.free_slots = None
+        self._has_metadata = False
         self.devices = []
         self.rooms = []
         self._now: Callable[[], datetime] = now
-        self.update()
-        self.log()
+        try:
+            self.update()
+            if not self.serial or not self._has_metadata:
+                raise ValueError("Incomplete MAX! Cube handshake")
+        except Exception:
+            self.disconnect()
+            raise
 
     @property
     def use_persistent_connection(self) -> bool:
@@ -83,7 +95,7 @@ class MaxCube(MaxDevice):
                 logger.info(" --- " + str(device))
 
     def update(self):
-        return self.__parse_responses(self.__commander.update())
+        self.__parse_responses(self.__commander.update())
 
     def get_devices(self):
         return self.devices
@@ -114,59 +126,76 @@ class MaxCube(MaxDevice):
 
     def __parse_responses(self, messages):
         for msg in messages:
-            try:
-                cmd = msg.cmd
-                if cmd == "C":
+            if msg.cmd == "C":
+                try:
                     self.parse_c_message(msg.arg)
-                elif cmd == "H":
-                    self.parse_h_message(msg.arg)
-                elif cmd == "L":
-                    self.parse_l_message(msg.arg)
-                elif cmd == "M":
+                except (ValueError, IndexError):
+                    logger.warning("Ignoring invalid MAX! device configuration", exc_info=True)
+            elif msg.cmd == "H":
+                self.parse_h_message(msg.arg)
+            elif msg.cmd == "L":
+                self.parse_l_message(msg.arg)
+            elif msg.cmd == "M":
+                try:
                     self.parse_m_message(msg.arg)
-                else:
-                    logger.debug("Ignored unsupported message: %s" % (msg))
-            except Exception:
-                logger.warn(f"Error processing response message {msg}", exc_info=True)
+                except (IndexError, struct.error) as err:
+                    raise ValueError("Invalid MAX! Cube room metadata") from err
+            else:
+                logger.debug("Ignoring MAX! message type %s", msg.cmd)
 
     def parse_c_message(self, message):
-        logger.debug("Parsing c_message: " + message)
-        params = message.split(",")
-        device_rf_address = params[0].upper()
-        data = bytearray(base64.b64decode(params[1]))
+        rf_address, encoded = message.split(",", 1)
+        device = self.device_by_rf(rf_address.upper())
+        if device is None:
+            return
 
-        device = self.device_by_rf(device_rf_address)
-        if device and device.is_thermostat():
-            device.comfort_temperature = data[18] / 2.0
-            device.eco_temperature = data[19] / 2.0
-            device.max_temperature = data[20] / 2.0
-            device.min_temperature = data[21] / 2.0
-            device.programme = get_programme(data[29:])
+        data = base64.b64decode(encoded, validate=True)
+        device.firmware_version = format_firmware(data[6:7].hex())
+        if device.is_thermostat() or device.is_wallthermostat():
+            device.comfort_temperature = data[18] / 2
+            device.eco_temperature = data[19] / 2
+            device.max_temperature = data[20] / 2
+            device.min_temperature = data[21] / 2
+            if len(data) >= 211:
+                device.programme = get_programme(data[29:211])
 
-        if device and device.is_wallthermostat():
-            device.comfort_temperature = data[18] / 2.0
-            device.eco_temperature = data[19] / 2.0
-            device.max_temperature = data[20] / 2.0
-            device.min_temperature = data[21] / 2.0
-            device.programme = get_programme(data[29:])
-            
-        if device and device.is_windowshutter():
-            # Pure Speculation based on this:
-            # Before: [17][12][162][178][4][0][20][15]KEQ0839778
-            # After:  [17][12][162][178][4][1][20][15]KEQ0839778
+        if device.is_thermostat():
+            device.valve_config = data[25:29]
+            boost_duration = data[25] >> 5
+            decalcification_day = data[26] >> 5
+            device.settings = {
+                "temperature_offset": (data[22] - 7) / 2,
+                "window_open_temperature": data[23] / 2,
+                "window_open_duration_minutes": data[24] * 5,
+                "boost_duration_minutes": BOOST_DURATIONS[boost_duration],
+                "boost_valve_position": (data[25] & 31) * 5,
+                "decalcification_day": DAYS[decalcification_day] if decalcification_day < 7 else None,
+                "decalcification_hour": data[26] & 31,
+                "maximum_valve_position": round(data[27] * 100 / 255, 1),
+                "valve_offset": round(data[28] * 100 / 255, 1),
+            }
+        elif device.is_windowshutter():
             device.initialized = data[5]
 
     def parse_h_message(self, message):
-        logger.debug("Parsing h_message: " + message)
         tokens = message.split(",")
+        if len(tokens) < 3 or not tokens[0] or len(tokens[1]) != 6 or len(tokens[2]) != 4:
+            raise ValueError("Invalid MAX! Cube identity message")
         self.serial = tokens[0]
         self.rf_address = tokens[1]
-        self.firmware_version = (tokens[2][0:2]) + "." + (tokens[2][2:4])
+        self.firmware_version = format_firmware(tokens[2])
+        if len(tokens) >= 7:
+            self.duty_cycle = int(tokens[5], 16)
+            self.free_slots = int(tokens[6], 16)
 
     def parse_m_message(self, message):
         logger.debug("Parsing m_message: " + message)
         data = bytearray(base64.b64decode(message.split(",")[2]))
+        if len(data) < 4:
+            raise ValueError("Invalid MAX! Cube device list")
         num_rooms = data[2]
+        seen_rooms = set()
+        seen_devices = set()
 
         pos = 3
         for _ in range(0, num_rooms):
@@ -178,6 +207,7 @@ class MaxCube(MaxDevice):
             device_rf_address = self.parse_rf_address(data[pos : pos + 3])
             pos += 3
 
+            seen_rooms.add(room_id)
             room = self.room_by_id(room_id)
 
             if not room:
@@ -215,6 +245,7 @@ class MaxCube(MaxDevice):
                     self.devices.append(device)
 
             if device:
+                seen_devices.add(device_rf_address)
                 device.type = device_type
                 device.rf_address = device_rf_address
                 device.room_id = room_id
@@ -223,58 +254,58 @@ class MaxCube(MaxDevice):
 
             pos += 1 + 3 + 10 + device_name_length + 2
 
+        self.rooms = [room for room in self.rooms if room.id in seen_rooms]
+        self.devices = [device for device in self.devices if device.rf_address in seen_devices]
+        self._has_metadata = True
+
     def parse_l_message(self, message):
-        logger.debug("Parsing l_message: " + message)
-        data = bytearray(base64.b64decode(message))
+        data = base64.b64decode(message, validate=True)
+        reported = []
         pos = 0
-
         while pos < len(data):
-            length = data[pos]
-            device_rf_address = self.parse_rf_address(data[pos + 1 : pos + 4])
+            size = data[pos] + 1
+            if size < 7 or pos + size > len(data):
+                raise ValueError("Invalid MAX! device state record length")
+            frame = data[pos : pos + size]
+            device = self.device_by_rf(self.parse_rf_address(frame[1:4]))
+            if device is not None:
+                if device.is_thermostat() and size < 12:
+                    raise ValueError("Incomplete MAX! radiator thermostat record")
+                if device.is_wallthermostat() and size < 13:
+                    raise ValueError("Incomplete MAX! wall thermostat record")
+                reported.append((device, frame))
+            pos += size
 
-            device = self.device_by_rf(device_rf_address)
+        for device in self.devices:
+            device.reported = False
 
-            if device:
-                bits1, bits2 = struct.unpack("BB", bytearray(data[pos + 5 : pos + 7]))
-                device.battery = self.resolve_device_battery(bits2)
+        for device, frame in reported:
+            device.reported = True
+            flags = frame[6]
+            device.battery = self.resolve_device_battery(flags)
+            device.panel_locked = bool(flags & 0x20)
+            device.link_error = bool(flags & 0x40)
+            if device.is_windowshutter():
+                device.is_open = bool(flags & 3)
+                continue
 
-            # Thermostat or Wall Thermostat
-            if device and (device.is_thermostat() or device.is_wallthermostat()):
-                device.target_temperature = (data[pos + 8] & 0x7F) / 2.0
-                bits1, bits2 = struct.unpack("BB", bytearray(data[pos + 5 : pos + 7]))
-                device.mode = self.resolve_device_mode(bits2)
+            device.mode = self.resolve_device_mode(flags)
+            device.target_temperature = (frame[8] & 0x7F) / 2
+            device.holiday_until = None
+            if device.mode == MAX_DEVICE_MODE_VACATION:
+                device.holiday_until = decode_holiday_until(frame[9:12])
 
-            # Thermostat
-            if device and device.is_thermostat():
-                device.valve_position = data[pos + 7]
-                if (
-                    device.mode == MAX_DEVICE_MODE_MANUAL
-                    or device.mode == MAX_DEVICE_MODE_AUTOMATIC
-                ):
-                    actual_temperature = (
-                        (data[pos + 9] & 0xFF) * 256 + (data[pos + 10] & 0xFF)
-                    ) / 10.0
-                    if actual_temperature != 0:
-                        device.actual_temperature = actual_temperature
-                else:
-                    device.actual_temperature = None
+            if device.is_wallthermostat():
+                actual = (((frame[8] & 0x80) << 1) + frame[12]) / 10
+            else:
+                device.valve_position = frame[7] if frame[7] <= 100 else None
+                actual = None
+                if device.mode in (MAX_DEVICE_MODE_MANUAL, MAX_DEVICE_MODE_AUTOMATIC):
+                    actual = (((frame[9] & 1) << 8) | frame[10]) / 10
 
-            # Wall Thermostat
-            if device and device.is_wallthermostat():
-                device.actual_temperature = (
-                    ((data[pos + 8] & 0x80) << 1) + data[pos + 12]
-                ) / 10.0
-
-            # Window Shutter
-            if device and device.is_windowshutter():
-                status = data[pos + 6] & 0x03
-                if status > 0:
-                    device.is_open = True
-                else:
-                    device.is_open = False
-
-            # Advance our pointer to the next submessage
-            pos += length + 1
+            if actual:
+                device.actual_temperature = actual
+                device.temperature_reported_at = self._now()
 
     def set_target_temperature(self, thermostat, temperature):
         return self.set_temperature_mode(thermostat, temperature, None)
@@ -282,73 +313,88 @@ class MaxCube(MaxDevice):
     def set_mode(self, thermostat, mode):
         return self.set_temperature_mode(thermostat, None, mode)
 
-    def set_temperature_mode(self, thermostat, temperature, mode):
-        logger.debug(
-            "Setting temperature %s and mode %s on %s!",
-            temperature,
-            mode,
-            thermostat.rf_address,
-        )
-
-        if not thermostat.is_thermostat() and not thermostat.is_wallthermostat():
-            logger.error("%s is no (wall-)thermostat!", thermostat.rf_address)
-            return
-
+    def set_temperature_mode(self, thermostat, temperature, mode, *, until=None):
+        """Set a temperature or mode on thermostats in the selected room."""
+        if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
+            raise ValueError("Select a MAX! thermostat")
         if mode is None:
             mode = thermostat.mode
+        if mode not in range(4):
+            raise ValueError("The thermostat mode is unavailable")
         if temperature is None:
-            temperature = (
-                0
-                if mode == MAX_DEVICE_MODE_AUTOMATIC
-                else thermostat.target_temperature
-            )
-        room = to_hex(thermostat.room_id)
-        target_temperature = to_hex(int(temperature * 2) + (mode << 6))
-        target_temperature_auto = thermostat.get_programmed_temp_at(self._now())
-#        byte_cmd = "000440000000" + rf_address + room + to_hex(target_temperature)
-        # send rather to all devices in room, because byte_cmd modification to only device - breaks bug between connected device in room
-        devices = self.devices_by_room(self.room_by_id(thermostat.room_id))
-        _sent_ok = True
-        for device in devices:
-            if thermostat.is_thermostat() or thermostat.is_wallthermostat():
-                rf_address = device.rf_address
-                byte_cmd = "000040000000" + rf_address + room + target_temperature
-                if self.__commander.send_radio_msg(byte_cmd):
-                    device.mode = mode
-                    if temperature > 0:
-                        device.target_temperature = int(temperature * 2) / 2.0
-                    elif mode == MAX_DEVICE_MODE_AUTOMATIC:
-                        device.target_temperature = target_temperature_auto
-                else:
-                    _sent_ok = False
-        return _sent_ok
+            temperature = 0 if mode == MAX_DEVICE_MODE_AUTOMATIC else thermostat.target_temperature
+        if (
+            temperature is None
+            or not isfinite(temperature)
+            or not (4.5 <= temperature <= 30.5 or temperature == 0 and mode == 0)
+            or temperature * 2 % 1
+        ):
+            raise ValueError("Temperature must be 4.5–30.5 °C in 0.5 °C steps")
 
+        target = to_hex(int(temperature * 2) | (mode << 6))
+        if mode == MAX_DEVICE_MODE_VACATION:
+            end = until or thermostat.holiday_until
+            if end is None:
+                raise ValueError("The holiday mode needs an end date and time")
+            target += encode_holiday_until(end, self._now()).hex()
+
+        room = self.room_by_id(thermostat.room_id)
+        devices = self.devices_by_room(room) if room is not None and room.id else [thermostat]
+        thermostats = [device for device in devices if device.is_thermostat() or device.is_wallthermostat()]
+        for device in thermostats:
+            command = "000040000000" + device.rf_address + to_hex(device.room_id) + target
+            try:
+                accepted = self._send_radio(command)
+            except (OSError, ValueError) as err:
+                raise OSError(f"{device.name}: delivery could not be confirmed") from err
+            if not accepted:
+                logger.warning("MAX! Cube rejected the temperature command for %s", device.name)
+                return False
+        return True
+
+    def _send_radio(self, command):
+        try:
+            return self.__commander.send_radio_msg(command)
+        finally:
+            if self.__commander.duty_cycle is not None:
+                self.duty_cycle = self.__commander.duty_cycle
+                self.free_slots = self.__commander.free_slots
 
     def set_programme(self, thermostat, day, metadata):
-        # compare with current programme
-        if thermostat.programme[day] == metadata:
-            logger.debug("Skipping setting unchanged programme for " + day)
-            return
+        """Write both blocks of one day's schedule to the selected thermostat."""
+        if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
+            raise ValueError("Select a MAX! thermostat")
+        if day not in DAYS:
+            raise ValueError(f"Unknown weekday: {day}")
+        points = normalize_programme(metadata)
+        if thermostat.programme.get(day) == points:
+            return True
 
-        heat_time_tuples = [(x["temp"], x["until"]) for x in metadata]
-        # pad heat_time_tuples so that there are always seven
-        for _ in range(7 - len(heat_time_tuples)):
-            heat_time_tuples.append((0, "00:00"))
-        command = ""
-        if thermostat.is_room():
-            rf_flag = RF_FLAG_IS_ROOM
-            devices = self.devices_by_room(thermostat)
-        else:
-            rf_flag = RF_FLAG_IS_DEVICE
-            devices = [thermostat]
-        command += UNKNOWN + rf_flag + CMD_SET_PROG + RF_NULL_ADDRESS
-        for device in devices:
-            command += device.rf_address
-            command += to_hex(device.room_id)
-            command += to_hex(n_from_day_of_week(day))
-            for heat, time in heat_time_tuples:
-                command += temp_and_time(heat, time)
-        return self.__commander.send_radio_msg(command)
+        encoded = [temp_and_time(point["temp"], point["until"]) for point in points]
+        encoded.extend([encoded[-1]] * (13 - len(encoded)))
+        header = UNKNOWN + RF_FLAG_IS_DEVICE + CMD_SET_PROG + RF_NULL_ADDRESS
+        address = header + thermostat.rf_address + to_hex(thermostat.room_id)
+        weekday = n_from_day_of_week(day)
+        for block, data in ((weekday, encoded[:7]), (weekday | 0x08, encoded[7:])):
+            if not self._send_radio(address + to_hex(block) + "".join(data)):
+                return False
+        return True
+
+    def set_boost_configuration(self, thermostat, duration, valve_position=None):
+        """Change Boost parameters while preserving the other valve settings."""
+        if not thermostat.is_thermostat() or not thermostat.valve_config:
+            raise ValueError("Boost configuration needs a radiator thermostat with valve data")
+        if duration not in BOOST_DURATIONS:
+            raise ValueError("Unsupported MAX! Boost duration")
+        previous = thermostat.valve_config
+        opening = previous[0] & 31
+        if valve_position is not None:
+            if valve_position not in range(0, 101, 5):
+                raise ValueError("Boost valve opening must be 0–100% in 5% steps")
+            opening = int(valve_position) // 5
+        config = bytes(((BOOST_DURATIONS.index(duration) << 5) | opening,)) + previous[1:]
+        command = "000012000000" + thermostat.rf_address + to_hex(thermostat.room_id)
+        return config == previous or self._send_radio(command + config.hex())
 
     def devices_as_json(self):
         devices = []
@@ -380,26 +426,50 @@ class MaxCube(MaxDevice):
         return "".join("{:02X}".format(x) for x in address)
 
 
-def get_programme(bits):
-    n = 26
+def format_firmware(raw):
+    return ".".join(str(int(component, 16)) for component in raw.lstrip("0") or "0")
+
+
+def decode_holiday_until(data):
+    day = data[0] & 0x1F
+    month = ((data[0] >> 5) << 1) | (data[1] >> 7)
+    year = 2000 + (data[1] & 0x1F)
+    half_hours = data[2]
+    try:
+        return datetime(year, month, day, half_hours // 2, (half_hours % 2) * 30)
+    except ValueError:
+        return None
+
+
+def encode_holiday_until(end, current):
+    if end.tzinfo is not None:
+        end = end.astimezone(current.tzinfo).replace(tzinfo=None)
+    if end <= current.replace(tzinfo=None) or not 2000 <= end.year <= 2031:
+        raise ValueError("The holiday end must be in the future and in 2000–2031")
+    if end.minute not in (0, 30) or end.second or end.microsecond:
+        raise ValueError("The holiday end must be on the hour or half-hour")
+    return bytes((
+        ((end.month >> 1) << 5) | end.day,
+        ((end.month & 1) << 7) | (end.year - 2000),
+        end.hour * 2 + end.minute // 30,
+    ))
+
+
+def get_programme(data):
+    if len(data) != 182:
+        raise ValueError("Incomplete MAX! weekly programme")
     programme = {}
-    days = [bits[i : i + n] for i in range(0, len(bits), n)]
-    for j, day in enumerate(days):
-        n = 2
-        settings = [day[i : i + n] for i in range(0, len(day), n)]
-        day_programme = []
-        for setting in settings:
-            word = format(setting[0], "08b") + format(setting[1], "08b")
-            temp = int(int(word[:7], 2) / 2)
-            time_mins = int(word[7:], 2) * 5
-            mins = time_mins % 60
-            hours = int((time_mins - mins) / 60)
-            time = "{:02d}:{:02d}".format(hours, mins)
-            day_programme.append({"temp": temp, "until": time})
-            if time == "24:00":
-                # This appears to flag the end of usable set points
+    for day, offset in zip(DAYS, range(0, 182, 26)):
+        points = []
+        for start in range(offset, offset + 26, 2):
+            word = int.from_bytes(data[start : start + 2])
+            temperature = (word >> 9) / 2
+            minutes = (word & 0x1FF) * 5
+            hour, minute = divmod(minutes, 60)
+            points.append({"temp": temperature, "until": f"{hour:02}:{minute:02}"})
+            if minutes == 1440:
                 break
-        programme[day_of_week_from_n(j)] = day_programme
+        programme[day] = points
     return programme
 
 
@@ -411,18 +481,42 @@ def day_of_week_from_n(day):
     return DAYS[day]
 
 
+def _parse_until(time):
+    try:
+        hour, minute = map(int, time.split(":"))
+    except (AttributeError, ValueError) as err:
+        raise ValueError("Use HH:MM for the end of each period") from err
+    if not 0 <= hour <= 24 or not 0 <= minute <= 55 or minute % 5 or hour == 24 and minute:
+        raise ValueError("Times must be between 00:00 and 24:00 in 5-minute steps")
+    return hour * 60 + minute
+
+
+def normalize_programme(points):
+    if not isinstance(points, list) or not 1 <= len(points) <= 13:
+        raise ValueError("Supply from 1 to 13 periods for the day")
+    normalized = []
+    previous_end = 0
+    for point in points:
+        try:
+            temperature = float(point["temp"])
+            until = _parse_until(point["until"])
+        except (KeyError, TypeError) as err:
+            raise ValueError("Each period needs a temperature and an end time") from err
+        if until <= previous_end:
+            raise ValueError("Period end times must be strictly increasing")
+        if not isfinite(temperature) or not 5 <= temperature <= 30 or temperature * 2 % 1:
+            raise ValueError("Programme temperatures must be 5–30 °C in 0.5 °C steps")
+        hour, minute = divmod(until, 60)
+        normalized.append({"temp": temperature, "until": f"{hour:02}:{minute:02}"})
+        previous_end = until
+    if previous_end != 1440:
+        raise ValueError("The last period must end at 24:00")
+    return normalized
+
+
 def temp_and_time(temp, time):
-    temp = float(temp)
-    assert temp <= 32, "Temp must be 32 or lower"
-    assert temp % 0.5 == 0, "Temp must be increments of 0.5"
-    temp = int(temp * 2)
-    hours, mins = [int(x) for x in time.split(":")]
-    assert mins % 5 == 0, "Time must be a multiple of 5 mins"
-    mins = hours * 60 + mins
-    bits = format(temp, "07b") + format(int(mins / 5), "09b")
-    return to_hex(int(bits, 2))
+    return f"{(int(temp * 2) << 9) | (_parse_until(time) // 5):04X}"
 
 
 def to_hex(value):
-    "Return value as hex word"
     return format(value, "02X")

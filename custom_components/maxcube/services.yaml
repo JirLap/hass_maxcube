@@ -1,0 +1,80 @@
+get_weekly_schedule:
+  target:
+    entity:
+      integration: maxcube
+      domain: climate
+
+set_day_schedule:
+  target:
+    entity:
+      integration: maxcube
+      domain: climate
+  fields:
+    day:
+      required: true
+      selector:
+        select:
+          options:
+            - monday
+            - tuesday
+            - wednesday
+            - thursday
+            - friday
+            - saturday
+            - sunday
+    periods:
+      required: true
+      example:
+        - temp: 18
+          until: "06:00"
+        - temp: 21.5
+          until: "24:00"
+      selector:
+        object:
+
+set_holiday:
+  target:
+    entity:
+      integration: maxcube
+      domain: climate
+  fields:
+    temperature:
+      required: true
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+    until:
+      required: true
+      selector:
+        datetime:
+
+configure_boost:
+  target:
+    entity:
+      integration: maxcube
+      domain: climate
+  fields:
+    duration:
+      required: true
+      example: "10"
+      selector:
+        select:
+          options:
+            - {value: "0", label: "0 min"}
+            - {value: "5", label: "5 min"}
+            - {value: "10", label: "10 min"}
+            - {value: "15", label: "15 min"}
+            - {value: "20", label: "20 min"}
+            - {value: "25", label: "25 min"}
+            - {value: "30", label: "30 min"}
+            - {value: "60", label: "60 min"}
+    valve_position:
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 5
+          unit_of_measurement: "%"

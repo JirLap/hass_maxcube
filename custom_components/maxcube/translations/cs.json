@@ -9,11 +9,17 @@
           "scan_interval": "Interval skenování"
         },
         "data_description": {
-          "host": "The IP address of the MaCube GW unit. The device should have been configured with a static address.",
-          "port": "The port the MaxCube GW unit is listening for read requests on.",
-          "scan_interval": "The interval (in seconds) of refreshing values."
+          "host": "IP adresa nebo název brány.",
+          "port": "TCP port brány.",
+          "scan_interval": "Interval aktualizace v sekundách."
         }
       }
+    },
+    "error": {
+      "cannot_connect": "Nepodařilo se připojit k MAX! Cube nebo načíst úvodní údaje."
+    },
+    "abort": {
+      "already_configured": "Tato brána MAX! Cube už je nastavená."
     }
   },
   "options": {
@@ -24,18 +30,47 @@
           "scan_interval": "Interval skenování"
         },
         "data_description": {
-          "scan_interval": "The interval (in seconds) of refreshing values."
+          "scan_interval": "Interval aktualizace v sekundách."
+        }
+      }
+    }
+  },
+  "services": {
+    "get_weekly_schedule": {
+      "name": "Načíst týdenní program"
+    },
+    "set_day_schedule": {
+      "name": "Nastavit den týdenního programu",
+      "fields": {
+        "day": {
+          "name": "Den v týdnu"
+        },
+        "periods": {
+          "name": "Časové úseky"
         }
       }
     },
-    "error": {
-      "write": "Error on write request to pump. Verify your `Remote write port` or `Remote address`.",
-      "read": "Error on read request from pump. Verify your `Remote read port` or `Remote address`.",
-      "address": "Invalid remote address specified. Address must be an IP address or a resolvable hostname.",
-      "address_in_use": "The selected listening port is already in use on this system.",
-      "model": "The selected model doesn't seem to support MODBUS40",
-      "unknown": "[%key:common::config_flow::error::unknown%]",
-      "url": "The specified URL is not well formed nor supported"
+    "set_holiday": {
+      "name": "Nastavit dočasnou teplotu",
+      "fields": {
+        "temperature": {
+          "name": "Teplota v °C"
+        },
+        "until": {
+          "name": "Datum a čas konce"
+        }
+      }
+    },
+    "configure_boost": {
+      "name": "Nastavit Boost hlavice",
+      "fields": {
+        "duration": {
+          "name": "Délka"
+        },
+        "valve_position": {
+          "name": "Otevření ventilu"
+        }
+      }
     }
   }
 }

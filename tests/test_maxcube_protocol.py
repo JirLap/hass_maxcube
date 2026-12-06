@@ -1,0 +1,191 @@
+"""Offline regression tests for the original MAX! Cube LAN transport."""
+
+import base64
+from datetime import datetime
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "maxcube"))
+
+from maxcube_api import commander
+from maxcube_api.cube import (
+    DAYS,
+    MaxCube,
+    decode_holiday_until,
+    encode_holiday_until,
+    get_programme,
+    temp_and_time,
+)
+from maxcube_api.message import Message
+
+HEAD = bytes.fromhex("ABCDEF")
+WALL = bytes.fromhex("112233")
+WINDOW = bytes.fromhex("010203")
+NOW = datetime(2026, 12, 6, 10)
+PROGRAMME = bytes.fromhex("4F20") * 91
+
+
+def make_meta():
+    data = b"\x00\x00\x01\x01\x04Room" + WALL + b"\x03"
+    for kind, address, serial, name in (
+        (1, HEAD, b"HEAD000001", b"Head"),
+        (3, WALL, b"WALL000001", b"Wall"),
+        (4, WINDOW, b"WIND000001", b"Window"),
+    ):
+        data += bytes((kind,)) + address + serial + bytes((len(name),)) + name + b"\x01"
+    return Message("M", "00,01," + base64.b64encode(data).decode())
+
+
+def make_configuration():
+    data = bytearray(29)
+    data[6] = 0x11
+    data[18:29] = bytes.fromhex("2A243C0A071803320CFF00")
+    data.extend(PROGRAMME)
+    return Message("C", HEAD.hex() + "," + base64.b64encode(data).decode())
+
+
+def make_status():
+    data = b"\x0b" + HEAD + bytes.fromhex("091278282800D200")
+    data += b"\x0c" + WALL + bytes.fromhex("0912180428000000DA")
+    data += b"\x06" + WINDOW + bytes.fromhex("091202")
+    return Message("L", base64.b64encode(data).decode())
+
+
+class FakeBridge:
+    """Respond to reads and record the commands sent by the real client."""
+
+    def __init__(self):
+        self.initial_messages = [
+            Message("H", "CUBE000001,AAAAAA,0113,00000000,00000000,00,32"),
+            make_meta(),
+            make_configuration(),
+            make_status(),
+        ]
+        self.sent = []
+        self.command_statuses = []
+        self.connections = []
+
+    def connect(self, host, port, timeout):
+        bridge = self
+
+        class Peer:
+            def __init__(self):
+                self.incoming = list(bridge.initial_messages)
+                self.closed = False
+
+            def recv(self, deadline):
+                if not self.incoming:
+                    raise TimeoutError("No reply")
+                message = self.incoming.pop(0)
+                if isinstance(message, Exception):
+                    raise message
+                return message
+
+            def send(self, message):
+                if message.cmd == "l":
+                    self.incoming.append(make_status())
+                if message.cmd == "s":
+                    bridge.sent.append(base64.b64decode(message.arg))
+                    status = bridge.command_statuses.pop(0) if bridge.command_statuses else "0"
+                    if status is not None:
+                        self.incoming.append(Message("S", f"01,{status},31"))
+
+            def close(self):
+                self.closed = True
+
+        peer = Peer()
+        self.connections.append(peer)
+        return peer
+
+
+class MaxCubeTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge = FakeBridge()
+        self.enterContext(patch.object(commander, "Connection", self.bridge.connect))
+
+    def test_silent_initial_connection_fails_and_closes(self):
+        self.bridge.initial_messages.clear()
+        with self.assertRaises(TimeoutError):
+            MaxCube("fake")
+        self.assertTrue(self.bridge.connections[0].closed)
+
+    def test_short_lived_read_closes_connection(self):
+        cube = MaxCube("fake", persistent=False)
+        self.assertEqual(cube.firmware_version, "1.1.3")
+        self.assertTrue(self.bridge.connections[0].closed)
+
+    def test_radio_flags_and_temperature_measurements(self):
+        cube = MaxCube("fake", now=lambda: NOW)
+        head = cube.device_by_rf(HEAD.hex().upper())
+        wall = cube.device_by_rf(WALL.hex().upper())
+        window = cube.device_by_rf(WINDOW.hex().upper())
+        self.assertEqual((head.valve_position, head.actual_temperature), (40, 21))
+        self.assertEqual((head.panel_locked, head.link_error), (True, True))
+        self.assertEqual(head.temperature_reported_at, NOW)
+        self.assertEqual(wall.actual_temperature, 21.8)
+        self.assertTrue(window.is_open)
+
+    def test_missing_device_is_not_marked_reported(self):
+        cube = MaxCube("fake")
+        head = cube.device_by_rf(HEAD.hex().upper())
+        cube.parse_l_message("")
+        self.assertFalse(head.reported)
+
+    def test_holiday_skips_window_and_combines_target_with_ending_time(self):
+        cube = MaxCube("fake", now=lambda: NOW)
+        head = cube.device_by_rf(HEAD.hex().upper())
+        ending = datetime(2026, 12, 6, 15, 30)
+        self.assertTrue(cube.set_temperature_mode(head, 19.5, 2, until=ending))
+        self.assertEqual([frame[6:9] for frame in self.bridge.sent], [HEAD, WALL])
+        self.assertEqual([frame[10:] for frame in self.bridge.sent], [bytes.fromhex("A7C61A1F")] * 2)
+        self.assertEqual((cube.duty_cycle, cube.free_slots), (1, 49))
+
+    def test_unanswered_radio_write_is_never_replayed(self):
+        cube = MaxCube("fake")
+        self.bridge.command_statuses = [None]
+        with self.assertRaises(OSError):
+            cube.set_temperature_mode(cube.devices[0], 19.5, 1)
+        self.assertEqual(len(self.bridge.sent), 1)
+        self.assertTrue(self.bridge.connections[0].closed)
+        cube.update()
+        self.assertEqual(len(self.bridge.connections), 2)
+
+    def test_schedule_preserves_half_degrees_and_splits_into_two_blocks(self):
+        cube = MaxCube("fake")
+        head = cube.devices[0]
+        self.assertEqual(get_programme(PROGRAMME)["saturday"], [{"temp": 19.5, "until": "24:00"}])
+        self.assertTrue(cube.set_programme(head, "monday", [
+            {"temp": 18, "until": "06:00"}, {"temp": 21.5, "until": "24:00"}
+        ]))
+        first, second = self.bridge.sent
+        self.assertEqual((len(first), len(second)), (25, 23))
+        self.assertEqual((first[10], second[10]), (DAYS.index("monday"), DAYS.index("monday") | 8))
+        self.assertEqual(first[11:15].hex().upper(), temp_and_time(18, "06:00") + temp_and_time(21.5, "24:00"))
+
+    def test_schedule_reports_partial_failure_and_validates_before_writing(self):
+        cube = MaxCube("fake")
+        head = cube.devices[0]
+        with self.assertRaises(ValueError):
+            cube.set_programme(head, "tuesday", [{"temp": 18, "until": "06:00"}])
+        self.assertFalse(self.bridge.sent)
+        self.bridge.command_statuses = ["0", "1"]
+        self.assertFalse(cube.set_programme(head, "tuesday", [{"temp": 20, "until": "24:00"}]))
+        self.assertEqual(len(self.bridge.sent), 2)
+
+    def test_boost_preserves_unrelated_valve_fields(self):
+        cube = MaxCube("fake")
+        self.assertTrue(cube.set_boost_configuration(cube.devices[0], 10, 80))
+        self.assertEqual(self.bridge.sent[0].hex(), "000012000000abcdef01500cff00")
+
+    def test_date_round_trips_with_documented_example(self):
+        end = datetime(2011, 8, 29, 2)
+        self.assertEqual(decode_holiday_until(bytes.fromhex("9D0B04")), end)
+        self.assertEqual(encode_holiday_until(end, datetime(2011, 8, 28)), bytes.fromhex("9D0B04"))
+        with self.assertRaises(ValueError):
+            encode_holiday_until(datetime(2026, 12, 6, 12, 15), NOW)
+
+
+if __name__ == "__main__":
+    unittest.main()

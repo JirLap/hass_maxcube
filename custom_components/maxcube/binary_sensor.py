@@ -1,104 +1,88 @@
-"""Support for MAX! binary sensors via MAX! Cube."""
-from __future__ import annotations
+"""Binary sensors for MAX! devices."""
 
-from homeassistant.components.binary_sensor import (
-    BinarySensorDeviceClass,
-    BinarySensorEntity,
-)
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.entity import DeviceInfo
 
-from . import DATA_KEY
+from . import MaxCubeConfigEntry
+from .entity import MaxCubeEntity
 
-DOMAIN = "maxcube"
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant, entry: MaxCubeConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Iterate through all MAX! Devices and add window shutters."""
-    for handler in hass.data[DATA_KEY].values():
-        async_add_entities(
-            MaxCubeBattery(handler, device)
-            for device in handler.cube.devices
-        )
-        async_add_entities(
-            MaxCubeShutter(handler, device)
-            for device in handler.cube.devices
-            if device.is_windowshutter()
-        )       
-
-# def setup_platform(
-#     hass: HomeAssistant,
-#     config: ConfigType,
-#     add_entities: AddEntitiesCallback,
-#     discovery_info: DiscoveryInfoType | None = None,
-# ) -> None:
-#     """Iterate through all MAX! Devices and add window shutters."""
-#     devices: list[MaxCubeBinarySensorBase] = []
-#     for handler in hass.data[DATA_KEY].values():
-#         for device in handler.cube.devices:
-#             devices.append(MaxCubeBattery(handler, device))
-#             # Only add Window Shutters
-#             if device.is_windowshutter():
-#                 devices.append(MaxCubeShutter(handler, device))
-
-#     add_entities(devices)
+    coordinator = entry.runtime_data
+    entities = []
+    for device in coordinator.data.devices.values():
+        entities.append(MaxCubeBattery(coordinator, device))
+        entities.append(MaxCubeLinkProblem(coordinator, device))
+        if device.is_windowshutter():
+            entities.append(MaxCubeShutter(coordinator, device))
+        else:
+            entities.append(MaxCubePanelLock(coordinator, device))
+    async_add_entities(entities)
 
 
-class MaxCubeBinarySensorBase(BinarySensorEntity):
-    """Base class for maxcube binary sensors."""
-
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube BinarySensorEntity."""
-        self._cubehandle = handler
-        self._device = device
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device.serial)})
-#        self._attr_room = handler.cube.room_by_id(device.room_id)
-
-    def update(self) -> None:
-        """Get latest data from MAX! Cube."""
-        self._cubehandle.update()
-
-
-class MaxCubeShutter(MaxCubeBinarySensorBase):
-    """Representation of a MAX! Cube Binary Sensor device."""
+class MaxCubeShutter(MaxCubeEntity, BinarySensorEntity):
+    """Indicate an open window."""
 
     _attr_device_class = BinarySensorDeviceClass.WINDOW
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube BinarySensorEntity."""
-        super().__init__(handler, device)
-
-        self._attr_name = f"{self._device.name}"
-        self._attr_unique_id = self._device.serial
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
+        self._attr_name = device.name
+        self._attr_unique_id = device.serial
 
     @property
     def is_on(self):
-        """Return true if the binary sensor is on/open."""
-        return self._device.is_open
+        return self.device.is_open
 
 
-class MaxCubeBattery(MaxCubeBinarySensorBase):
-    """Representation of a MAX! Cube Binary Sensor device."""
+class MaxCubeBattery(MaxCubeEntity, BinarySensorEntity):
+    """Indicate when a device reports a low battery."""
 
     _attr_device_class = BinarySensorDeviceClass.BATTERY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube BinarySensorEntity."""
-        super().__init__(handler, device)
-
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
         self._attr_name = f"{device.name} Battery Low"
-        self._attr_unique_id = f"{self._device.serial}_battery"
+        self._attr_unique_id = f"{device.serial}_battery"
 
     @property
     def is_on(self):
-        """Return true if the binary sensor is on/open."""
-        return self._device.battery == 1
+        return None if self.device.battery is None else bool(self.device.battery)
+
+
+class MaxCubeLinkProblem(MaxCubeEntity, BinarySensorEntity):
+    """Expose the device's radio link error flag."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
+        self._attr_name = f"{device.name} Radio Link Problem"
+        self._attr_unique_id = f"{device.serial}_link_error"
+
+    @property
+    def is_on(self):
+        return self.device.link_error
+
+
+class MaxCubePanelLock(MaxCubeEntity, BinarySensorEntity):
+    """Expose the front-panel lock flag on thermostats."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
+        self._attr_name = f"{device.name} Panel Locked"
+        self._attr_unique_id = f"{device.serial}_panel_locked"
+
+    @property
+    def is_on(self):
+        return self.device.panel_locked

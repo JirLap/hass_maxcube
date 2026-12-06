@@ -1,125 +1,97 @@
-"""Support for MAX! sensors via MAX! Cube."""
-from __future__ import annotations
+"""Numeric measurements and diagnostics for MAX! Cube."""
 
-from homeassistant.components.sensor import (
-    SensorDeviceClass,
-)
-from homeassistant.const import EntityCategory
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
-from homeassistant.helpers.entity import Entity
-from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import DATA_KEY
+from . import MaxCubeConfigEntry
+from .entity import MaxCubeEntity, cube_device_info
 
-DOMAIN = "maxcube"
-
-UNIT_OF_MEASUREMENT_VALVE = "%"
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant, entry: MaxCubeConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Iterate through all MAX! Devices and add thermostats."""
-    for handler in hass.data[DATA_KEY].values():
-        async_add_entities(
-            MaxCubeValveSensor(handler, device)
-            for device in handler.cube.devices
-            if  device.is_thermostat()
-        )   
-        async_add_entities(
-            MaxCubeTemperature(handler, device)
-            for device in handler.cube.devices
-            if  device.is_wallthermostat()
-        )   
-
-# def setup_platform(
-#     hass: HomeAssistant,
-#     config: ConfigType,
-#     add_entities: AddEntitiesCallback,
-#     discovery_info: DiscoveryInfoType | None = None,
-# ) -> None:
-#     """Iterate through all MAX! Devices and add window shutters."""
-#     devices: list[MaxCubeSensorBase] = []
-#     for handler in hass.data[DATA_KEY].values():
-#         for device in handler.cube.devices:
-#             if device.is_thermostat():
-#                 devices.append(MaxCubeValveSensor(handler, device))
-#             if device.is_wallthermostat():
-#                 devices.append(MaxCubeTemperature(handler, device))
-
-#     add_entities(devices)
+    coordinator = entry.runtime_data
+    entities = [MaxCubeDutyCycle(coordinator), MaxCubeFreeSlots(coordinator)]
+    for device in coordinator.data.devices.values():
+        if device.is_thermostat():
+            entities.append(MaxCubeValveSensor(coordinator, device))
+        elif device.is_wallthermostat():
+            entities.append(MaxCubeTemperature(coordinator, device))
+    async_add_entities(entities)
 
 
-class MaxCubeSensorBase(Entity):
-    """Base class for maxcube sensors."""
+class MaxCubeValveSensor(MaxCubeEntity, SensorEntity):
+    """Report radiator valve opening."""
 
-#    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube Sensor Entity."""
-        self._cubehandle = handler
-        self._device = device
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device.serial)})
-#        self._attr_room = handler.cube.room_by_id(device.room_id)
-#        self._state = None
-
-    def update(self) -> None:
-        """Get latest data from MAX! Cube."""
-        self._cubehandle.update()
-
-
-class MaxCubeValveSensor(MaxCubeSensorBase):
-    """Representation of a MAX! Cube Sensor device."""
-
-    _attr_device_class = SensorDeviceClass.POWER_FACTOR
-
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube SensorEntity."""
-        super().__init__(handler, device)
-        self._unit_of_measurement = UNIT_OF_MEASUREMENT_VALVE
-        self._attr_name = f"{self._device.name} Valve"
-        self._attr_unique_id = f"{self._device.serial}_valve"
-
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
+        self._attr_name = f"{device.name} Valve"
+        self._attr_unique_id = f"{device.serial}_valve"
 
     @property
-    def unit_of_measurement(self):
-        return self._unit_of_measurement
+    def native_value(self):
+        return self.device.valve_position
 
-    @property
-    def state(self):
-        """Return saved state."""
-        return self._device.valve_position
 
-#    def update(self):
-#        """Get latest data from MAX! Cube."""
-#        self._cubehandle.update()
-#        device = self._cubehandle.cube.device_by_rf(self._rf_address)
-#        self._state = device.valve_position
-
-class MaxCubeTemperature(MaxCubeSensorBase):
-    """Representation of a MAX! Cube Sensor device."""
+class MaxCubeTemperature(MaxCubeEntity, SensorEntity):
+    """Report the wall thermostat's temperature."""
 
     _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
-    def __init__(self, handler, device):
-        """Initialize MAX! Cube SensorEntity."""
-        super().__init__(handler, device)
-
-        self._attr_name = f"{self._device.name} Temperature"
-        self._attr_unique_id = f"{self._device.serial}_temperature"
-        self._attr_unit_of_measurement = UnitOfTemperature.CELSIUS
-
-    @property
-    def state(self):
-        """Return the current temperature."""
-        return self._device.actual_temperature
+    def __init__(self, coordinator, device):
+        super().__init__(coordinator, device)
+        self._attr_name = f"{device.name} Temperature"
+        self._attr_unique_id = f"{device.serial}_temperature"
 
     @property
-    def unit_of_measurement(self):
-        """Return the unit of measurement of this entity, if any."""
-        return self._attr_unit_of_measurement
+    def native_value(self):
+        return self.device.actual_temperature
+
+
+class MaxCubeGatewaySensor(CoordinatorEntity, SensorEntity):
+    """Base for radio diagnostics reported by the LAN gateway."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, suffix):
+        super().__init__(coordinator)
+        self._attr_device_info = DeviceInfo(**cube_device_info(coordinator))
+        self._attr_unique_id = f"{coordinator.data.serial}_{suffix}"
+
+
+class MaxCubeDutyCycle(MaxCubeGatewaySensor):
+    """Report how much of the radio transmission allowance is in use."""
+
+    _attr_name = "Radio duty cycle"
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "duty_cycle")
+
+    @property
+    def native_value(self):
+        return self.coordinator.data.duty_cycle
+
+
+class MaxCubeFreeSlots(MaxCubeGatewaySensor):
+    """Report the number of free radio-command slots."""
+
+    _attr_name = "Free radio command slots"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "free_slots")
+
+    @property
+    def native_value(self):
+        return self.coordinator.data.free_slots

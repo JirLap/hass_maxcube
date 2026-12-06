@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from math import inf
-from time import time
+from time import monotonic
 
 
 @dataclass(frozen=True)
@@ -12,9 +12,9 @@ class Timeout:
 class Deadline:
     def __init__(self, timeout: Timeout, *, parent=None):
         if parent is None:
-            self.__deadline = time() + timeout.duration
+            self.__deadline = monotonic() + timeout.duration
         else:
-            self.__deadline = min(time() + timeout.duration, parent.__deadline)
+            self.__deadline = min(monotonic() + timeout.duration, parent.__deadline)
         self.__timeout = timeout
         self.__parent = parent
 
@@ -27,7 +27,7 @@ class Deadline:
         return self.__parent.fullname() + ":" + self.name()
 
     def remaining(self, *, lower_bound: float = 0, upper_bound: float = inf) -> float:
-        return min(max(lower_bound, self.__deadline - time()), upper_bound)
+        return min(max(lower_bound, self.__deadline - monotonic()), upper_bound)
 
     def is_expired(self) -> bool:
         return self.remaining() <= 0

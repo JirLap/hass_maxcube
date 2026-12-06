@@ -14,6 +14,12 @@
           "scan_interval": "The interval (in seconds) of refreshing values."
         }
       }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to MAX! Cube or read its initial data."
+    },
+    "abort": {
+      "already_configured": "This MAX! Cube is already configured."
     }
   },
   "options": {
@@ -27,15 +33,44 @@
           "scan_interval": "The interval (in seconds) of refreshing values."
         }
       }
+    }
+  },
+  "services": {
+    "get_weekly_schedule": {
+      "name": "Read weekly schedule"
     },
-    "error": {
-      "write": "Error on write request to pump. Verify your `Remote write port` or `Remote address`.",
-      "read": "Error on read request from pump. Verify your `Remote read port` or `Remote address`.",
-      "address": "Invalid remote address specified. Address must be an IP address or a resolvable hostname.",
-      "address_in_use": "The selected listening port is already in use on this system.",
-      "model": "The selected model doesn't seem to support MODBUS40",
-      "unknown": "[%key:common::config_flow::error::unknown%]",
-      "url": "The specified URL is not well formed nor supported"
+    "set_day_schedule": {
+      "name": "Set one day of the weekly schedule",
+      "fields": {
+        "day": {
+          "name": "Weekday"
+        },
+        "periods": {
+          "name": "Heating periods"
+        }
+      }
+    },
+    "set_holiday": {
+      "name": "Set temporary temperature",
+      "fields": {
+        "temperature": {
+          "name": "Temperature in °C"
+        },
+        "until": {
+          "name": "End date and time"
+        }
+      }
+    },
+    "configure_boost": {
+      "name": "Configure radiator Boost",
+      "fields": {
+        "duration": {
+          "name": "Duration"
+        },
+        "valve_position": {
+          "name": "Valve opening"
+        }
+      }
     }
   }
 }

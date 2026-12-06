@@ -1,59 +1,40 @@
-import logging
+"""Socket transport for CRLF-delimited MAX! Cube messages."""
+
 import socket
 
 from .deadline import Deadline
 from .message import Message
 
-logger = logging.getLogger(__name__)
-
 BLOCK_SIZE = 4096
-DEFAULT_TIMEOUT = 2.0
+MAX_MESSAGE_SIZE = 65536
+SEND_TIMEOUT = 2.0
 
 
-class Connection(object):
-    def __init__(self, host: str, port: int):
-        self.__buffer: bytearray = bytearray()
-        self.__socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.__socket.settimeout(DEFAULT_TIMEOUT)
-        self.__socket.connect((host, port))
-        logger.debug("Connected to %s:%d!" % (host, port))
-
-    def __read_buffered_msg(self) -> Message:
-        buf = self.__buffer
-        pos = buf.find(b"\r\n")
-        if pos < 0:
-            return None
-        result = buf[0:pos]
-        del buf[0 : pos + 2]
-        return Message.decode(result)
+class Connection:
+    def __init__(self, host: str, port: int, timeout: float):
+        self._buffer = bytearray()
+        self._socket = socket.create_connection((host, port), timeout)
 
     def recv(self, deadline: Deadline) -> Message:
-        msg = self.__read_buffered_msg()
-        try:
-            while msg is None:
-                self.__socket.settimeout(deadline.remaining(lower_bound=0.001))
-                tmp = self.__socket.recv(BLOCK_SIZE)
-                if len(tmp) > 0:
-                    self.__buffer.extend(tmp)
-                    msg = self.__read_buffered_msg()
-                    logger.debug("received: %s" % msg)
-                else:
-                    logger.debug("Connection shutdown by remote peer")
-                    self.close()
-                    return None
-        except socket.timeout:
-            logger.debug("readline timed out")
-        finally:
-            self.__socket.settimeout(DEFAULT_TIMEOUT)
-        return msg
+        while not deadline.is_expired():
+            end = self._buffer.find(b"\r\n")
+            if end >= 0:
+                frame = bytes(self._buffer[:end])
+                del self._buffer[: end + 2]
+                return Message.decode(frame)
 
-    def send(self, msg: Message):
-        self.__socket.send(msg.encode())
-        logger.debug("sent: %s" % msg)
+            self._socket.settimeout(deadline.remaining(lower_bound=0.001))
+            data = self._socket.recv(BLOCK_SIZE)
+            if not data:
+                raise ConnectionError("MAX! Cube closed the connection")
+            self._buffer.extend(data)
+            if len(self._buffer) > MAX_MESSAGE_SIZE:
+                raise ValueError("MAX! Cube reply exceeds the maximum message size")
+        raise TimeoutError(str(deadline))
 
-    def close(self):
-        try:
-            self.__socket.close()
-            logger.debug("closed")
-        except Exception:
-            logger.debug("Unable to close connection. Dropping it...")
+    def send(self, message: Message) -> None:
+        self._socket.settimeout(SEND_TIMEOUT)
+        self._socket.sendall(message.encode())
+
+    def close(self) -> None:
+        self._socket.close()
