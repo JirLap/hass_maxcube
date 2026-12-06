@@ -37,6 +37,11 @@
   },
   "entity": {
     "number": {
+      "comfort_temperature": {"name": "Komfortní teplota"},
+      "eco_temperature": {"name": "Úsporná teplota"},
+      "max_temperature": {"name": "Maximální teplota"},
+      "min_temperature": {"name": "Minimální teplota"},
+      "window_open_temperature": {"name": "Teplota při otevřeném okně"},
       "temperature_offset": {
         "name": "Korekce teploty"
       }

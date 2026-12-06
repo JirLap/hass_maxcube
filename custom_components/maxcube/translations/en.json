@@ -37,6 +37,11 @@
   },
   "entity": {
     "number": {
+      "comfort_temperature": {"name": "Comfort temperature"},
+      "eco_temperature": {"name": "Eco temperature"},
+      "max_temperature": {"name": "Maximum temperature"},
+      "min_temperature": {"name": "Minimum temperature"},
+      "window_open_temperature": {"name": "Open window temperature"},
       "temperature_offset": {
         "name": "Temperature offset"
       }

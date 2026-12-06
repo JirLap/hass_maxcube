@@ -83,6 +83,7 @@ class FakeBridge:
             make_status(),
         ]
         self.sent = []
+        self.woken = []
         self.command_statuses = []
         self.connections = []
         self.duty_cycle = "01"
@@ -107,6 +108,9 @@ class FakeBridge:
             def send(self, message):
                 if message.cmd == "l":
                     self.incoming.append(make_status())
+                if message.cmd == "z":
+                    bridge.woken.append(message.arg)
+                    self.incoming.append(Message("A", ""))
                 if message.cmd == "s":
                     bridge.sent.append(base64.b64decode(message.arg))
                     status = bridge.command_statuses.pop(0) if bridge.command_statuses else "0"
@@ -210,7 +214,60 @@ class MaxCubeTest(unittest.TestCase):
                 cube.set_programme(cube.devices[0], "monday", too_many)
         self.assertFalse(self.bridge.sent)
         self.assertTrue(cube.set_programme(cube.devices[0], "monday", periods[:6] + periods[-1:]))
+
+    def test_room_programme_uses_the_master_group_and_original_continuation_bit(self):
+        cube = MaxCube("fake")
+        room = cube.room_by_id(1)
+        thermostat, radiator = room.thermostats(cube.devices)
+        self.assertEqual(thermostat.rf_address, WALL.hex().upper())
+        self.assertEqual(radiator.rf_address, HEAD.hex().upper())
+        periods = [{"temp": 19.5, "until": f"{hour:02}:00"} for hour in range(1, 8)]
+        periods.append({"temp": 21.5, "until": "24:00"})
+
+        cube.wake_room_for_configuration(room.id)
+        self.assertTrue(cube.set_room_programme(room, thermostat, "monday", periods))
+
+        self.assertEqual(self.bridge.woken, ["1E,G,01"])
+        first, second = self.bridge.sent
+        prefix = bytes.fromhex("000410000000") + WALL + b"\x01"
+        self.assertEqual(first, prefix + b"\x02" + b"".join(
+            bytes.fromhex(temp_and_time(point["temp"], point["until"])) for point in periods[:7]
+        ))
+        self.assertEqual(second, prefix + b"\x12" + bytes.fromhex("5720") * 6)
+
+    def test_room_programme_sends_only_one_block_for_a_short_day(self):
+        cube = MaxCube("fake")
+        room = cube.room_by_id(1)
+        room.master_rf_address = None
+        radiator, _ = room.thermostats(cube.devices)
+        self.assertTrue(cube.set_room_programme(
+            room, radiator, "sunday", [{"temp": 19.5, "until": "24:00"}]
+        ))
+        self.assertEqual(self.bridge.sent, [
+            bytes.fromhex("000410000000") + HEAD + b"\x01\x01" + bytes.fromhex("4F20") * 7
+        ])
+
+    def test_rejected_room_programme_does_not_send_the_second_block(self):
+        cube = MaxCube("fake")
+        room = cube.room_by_id(1)
+        thermostat, _ = room.thermostats(cube.devices)
+        periods = [{"temp": 19.5, "until": f"{hour:02}:00"} for hour in range(1, 8)]
+        periods.append({"temp": 21.5, "until": "24:00"})
+        self.bridge.command_statuses = ["1"]
+        self.assertFalse(cube.set_room_programme(room, thermostat, "monday", periods))
         self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_room_temperatures_preserve_individual_offsets_and_other_fields(self):
+        cube = MaxCube("fake")
+        room = cube.room_by_id(1)
+        thermostat, radiator = room.thermostats(cube.devices)
+        self.assertTrue(cube.set_room_temperature_setting(room, "comfort_temperature", 22.5))
+        wall_command, head_command = self.bridge.sent
+        self.assertEqual(self.bridge.woken, ["1E,G,01"])
+        for command, device in ((wall_command, thermostat), (head_command, radiator)):
+            self.assertEqual(command[:6], bytes.fromhex("000011000000"))
+            self.assertEqual(command[6:10], bytes.fromhex(device.rf_address) + b"\x01")
+            self.assertEqual(command[10:], b"\x2D" + device.temperature_config[1:])
 
     def test_a_poll_without_configuration_does_not_confirm_a_cached_programme(self):
         cube = MaxCube("fake")

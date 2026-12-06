@@ -71,6 +71,21 @@ class Commander:
             if not self.use_persistent_connection:
                 self.disconnect()
 
+    def wake_room(self, room_id: int, *, acknowledge: bool) -> None:
+        """Ask the Cube to keep a room awake before sending its settings."""
+        try:
+            if self._connection is None:
+                self._connect()
+            self._connection.send(Message("z", f"1E,G,{room_id:02X}"))
+            if acknowledge:
+                self._receive("A", Deadline(REPLY_TIMEOUT))
+        except (OSError, ValueError):
+            self._close()
+            raise
+        finally:
+            if not self.use_persistent_connection:
+                self.disconnect()
+
     def _connect(self) -> list[Message]:
         deadline = Deadline(READ_TIMEOUT)
         try:

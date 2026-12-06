@@ -8,11 +8,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.setup import async_when_setup
 
 from .actions import async_register_actions
 from .const import DOMAIN
 from .coordinator import MaxCubeCoordinator
 from .entity import cube_device_info
+from .panel import async_setup_panel
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.NUMBER, Platform.SENSOR]
@@ -22,6 +24,7 @@ type MaxCubeConfigEntry = ConfigEntry[MaxCubeCoordinator]
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Make MAX! Cube actions available."""
     async_register_actions(hass)
+    async_when_setup(hass, "frontend", async_setup_panel)
     return True
 
 

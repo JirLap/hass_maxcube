@@ -10,6 +10,14 @@ In **Settings → Marketplace**, add `JirLap/hass_maxcube` as a custom integrati
 For a development version, copy `custom_components/maxcube` from the chosen branch into the Home Assistant configuration directory and restart. For a new setup, add **eQ-3 MAX! Custom** under **Settings → Devices & services** and enter the Cube's host and port. Existing custom config entries and entity unique IDs are reused.
 <!-- ha-marketplace:exclude-end -->
 
+## Room programme and configuration
+
+Open **MAX!** from the Home Assistant sidebar as an administrator. Choose a Cube and one of the rooms already configured on it. The editor loads the stored weekly programme and shows which thermostats reported a different programme. You can edit 1–13 periods per day, copy days and send only the changes. The final period always ends at midnight.
+
+The Cube sends a room command to its main thermostat and room group, following the original MAX! Software. After about five minutes Home Assistant reads each thermostat's configuration to verify the result. Use **Read from Cube** to see the latest programme and verification. The format for days with more than seven periods was checked against the original MAX! Software 1.4.6. It is covered by offline tests and still needs verification on physical hardware.
+
+Under **Settings → Devices & services**, each MAX! room has configuration entities for comfort, eco, minimum, maximum and open-window temperatures. Setting one value updates the room's thermostats and preserves their other settings, including individual offsets.
+
 ## Temperature offset
 
 Open the thermostat or radiator valve in **Settings → Devices & services** and find **Temperature offset** in its **Configuration** section. The offset is stored in the device and ranges from −3.5 to +3.5 °C in 0.5 °C steps. The setting is available after the Cube reports the device's temperature configuration.
@@ -27,7 +35,7 @@ The integration reads a fresh configuration before sending a change and copies t
 
 The thermostat's firmware runs these timers. A successful write means the Cube accepted the radio command. For a schedule write, the optional action response can report `pending` or `confirmed`. Home Assistant reads the configuration again after about five minutes. Check `get_weekly_schedule` for `confirmed` (the Cube now reports the requested programme) or `sent_not_confirmed` (the new programme could not be verified). The check only reads from the Cube.
 
-The seven-period write format is backed by [community hardware measurements](https://github.com/Ebenhoeh80/ha-maxcube/blob/v1.9.12/docs/ENGINEERING.md). A second write block for periods 8–13 still needs verification on hardware.
+The existing device action uses the seven-period format backed by [community hardware measurements](https://github.com/Ebenhoeh80/ha-maxcube/blob/v1.9.12/docs/ENGINEERING.md). Use the room editor for longer days.
 
 Add `dry_run: true` to validate the input without a radio command. The action returns `validated` when the input passes.
 

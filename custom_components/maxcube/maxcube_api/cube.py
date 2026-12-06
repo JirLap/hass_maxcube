@@ -34,6 +34,15 @@ RF_NULL_ADDRESS = "000000"
 DEFAULT_PORT = 62910
 BOOST_DURATIONS = (0, 5, 10, 15, 20, 25, 30, 60)
 MAX_WRITABLE_PERIODS = 7
+MAX_ROOM_PERIODS = 13
+SECOND_PROGRAMME_PART = 0x10
+ROOM_TEMPERATURE_SETTINGS = {
+    "comfort_temperature": 0,
+    "eco_temperature": 1,
+    "max_temperature": 2,
+    "min_temperature": 3,
+    "window_open_temperature": 5,
+}
 MIN_TEMPERATURE_OFFSET = -3.5
 MAX_TEMPERATURE_OFFSET = 3.5
 TEMPERATURE_OFFSET_STEP = 0.5
@@ -63,10 +72,12 @@ class MaxCube(MaxDevice):
         self.name = "Cube"
         self.type = MAX_CUBE
         self.firmware_version = None
+        self._firmware_number = 0
         self.duty_cycle = None
         self.free_slots = None
         self._has_metadata = False
         self._identity_reported = False
+        self.metadata_reported = False
         self.devices = []
         self.rooms = []
         self._now: Callable[[], datetime] = now
@@ -101,6 +112,7 @@ class MaxCube(MaxDevice):
 
     def update(self):
         self._identity_reported = False
+        self.metadata_reported = False
         for device in self.devices:
             device.programme_reported = False
             device.temperature_config_reported = False
@@ -218,6 +230,7 @@ class MaxCube(MaxDevice):
         self.serial = tokens[0]
         self.rf_address = tokens[1]
         self.firmware_version = format_firmware(tokens[2])
+        self._firmware_number = int(tokens[2], 16)
         if len(tokens) >= 7:
             self.duty_cycle = parse_optional_hex(tokens[5], maximum=100)
             self.free_slots = parse_optional_hex(tokens[6], maximum=0xFF)
@@ -252,6 +265,9 @@ class MaxCube(MaxDevice):
                 self.rooms.append(room)
             else:
                 room.name = name
+            room.master_rf_address = (
+                device_rf_address if device_rf_address != RF_NULL_ADDRESS else None
+            )
 
         num_devices = data[pos]
         pos += 1
@@ -291,7 +307,7 @@ class MaxCube(MaxDevice):
 
         self.rooms = [room for room in self.rooms if room.id in seen_rooms]
         self.devices = [device for device in self.devices if device.rf_address in seen_devices]
-        self._has_metadata = True
+        self._has_metadata = self.metadata_reported = True
 
     def parse_l_message(self, message):
         data = base64.b64decode(message, validate=True)
@@ -412,6 +428,73 @@ class MaxCube(MaxDevice):
         weekday = n_from_day_of_week(day)
         return self._send_radio(address + to_hex(weekday) + "".join(encoded))
 
+    def wake_room_for_configuration(self, room_id: int) -> None:
+        """Use the room wake-up that the original software sends before configuration."""
+        # The old protocol did not acknowledge z: through firmware version 22.
+        self.__commander.wake_room(room_id, acknowledge=self._firmware_number > 22)
+
+    def set_room_programme(self, room, thermostat, day, periods) -> bool:
+        """Send a room's daily programme using the original group command."""
+        if (
+            not room.id
+            or thermostat.room_id != room.id
+            or not (thermostat.is_thermostat() or thermostat.is_wallthermostat())
+        ):
+            raise ValueError("Select a thermostat in the MAX! Cube room")
+        if day not in DAYS:
+            raise ValueError(f"Unknown weekday: {day}")
+        points = normalize_programme(periods, maximum=MAX_ROOM_PERIODS, native_limits=True)
+        encoded = [temp_and_time(point["temp"], point["until"]) for point in points]
+        header = UNKNOWN + RF_FLAG_IS_ROOM + CMD_SET_PROG + RF_NULL_ADDRESS
+        prefix = header + thermostat.rf_address + to_hex(room.id)
+        weekday = n_from_day_of_week(day)
+        for offset, size, selector in (
+            (0, MAX_WRITABLE_PERIODS, weekday),
+            (MAX_WRITABLE_PERIODS, MAX_ROOM_PERIODS - MAX_WRITABLE_PERIODS,
+             weekday | SECOND_PROGRAMME_PART),
+        ):
+            words = encoded[offset : offset + size]
+            if not words:
+                break
+            words.extend([words[-1]] * (size - len(words)))
+            if not self._send_radio(prefix + to_hex(selector) + "".join(words)):
+                return False
+        return True
+
+    def set_room_temperature_setting(self, room, key: str, temperature: float) -> bool:
+        """Change one room value while keeping the other settings of each thermostat."""
+        if not isfinite(temperature) or not 4.5 <= temperature <= 30.5 or temperature * 2 % 1:
+            raise ValueError("Temperature must be 4.5–30.5 °C in 0.5 °C steps")
+        index = ROOM_TEMPERATURE_SETTINGS[key]
+        devices = room.thermostats(self.devices)
+        if not devices or any(not device.temperature_config_reported for device in devices):
+            raise ValueError("The Cube did not return temperature settings for every thermostat")
+
+        updates = []
+        encoded = int(temperature * 2)
+        for device in devices:
+            config = device.temperature_config
+            if config[index] == encoded:
+                continue
+            payload = config[:index] + bytes((encoded,)) + config[index + 1 :]
+            if payload[2] < payload[3]:
+                raise ValueError("The maximum temperature cannot be below the minimum")
+            updates.append((device, payload))
+        if updates:
+            self.wake_room_for_configuration(room.id)
+        for device, payload in updates:
+            try:
+                if not self._send_temperature_configuration(device, payload):
+                    return False
+            except (OSError, ValueError):
+                logger.warning("MAX! Cube did not acknowledge room configuration for %s", device.name)
+                return False
+        return True
+
+    def _send_temperature_configuration(self, device, payload):
+        prefix = "000011000000" + device.rf_address + to_hex(device.room_id)
+        return self._send_radio(prefix + payload.hex())
+
     def set_temperature_offset(self, thermostat, offset: float) -> bool:
         """Change only the offset byte in a freshly read thermostat configuration."""
         if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
@@ -446,8 +529,7 @@ class MaxCube(MaxDevice):
                 return True
 
             payload = config[:4] + bytes((encoded,)) + config[5:]
-            command = "000011000000" + address + to_hex(device.room_id) + payload.hex()
-            return self._send_radio(command)
+            return self._send_temperature_configuration(device, payload)
         finally:
             self.use_persistent_connection = persistent
             if not persistent:
@@ -573,13 +655,12 @@ def _parse_until(time):
     return hour * 60 + minute
 
 
-def normalize_programme(points):
-    if not isinstance(points, list) or not 1 <= len(points) <= MAX_WRITABLE_PERIODS:
-        raise ValueError(
-            f"Supply from 1 to {MAX_WRITABLE_PERIODS} periods for the day"
-        )
+def normalize_programme(points, *, maximum=MAX_WRITABLE_PERIODS, native_limits=False):
+    if not isinstance(points, list) or not 1 <= len(points) <= maximum:
+        raise ValueError(f"Supply from 1 to {maximum} periods for the day")
     normalized = []
     previous_end = 0
+    low, high = (4.5, 30.5) if native_limits else (5, 30)
     for point in points:
         try:
             temperature = float(point["temp"])
@@ -588,8 +669,8 @@ def normalize_programme(points):
             raise ValueError("Each period needs a temperature and an end time") from err
         if until <= previous_end:
             raise ValueError("Period end times must be strictly increasing")
-        if not isfinite(temperature) or not 5 <= temperature <= 30 or temperature * 2 % 1:
-            raise ValueError("Programme temperatures must be 5–30 °C in 0.5 °C steps")
+        if not isfinite(temperature) or not low <= temperature <= high or temperature * 2 % 1:
+            raise ValueError(f"Programme temperatures must be {low}–{high} °C in 0.5 °C steps")
         hour, minute = divmod(until, 60)
         normalized.append({"temp": temperature, "until": f"{hour:02}:{minute:02}"})
         previous_end = until

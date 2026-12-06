@@ -17,8 +17,15 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util.dt import now
 
 from .const import DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
-from .maxcube_api.cube import MaxCube, normalize_programme
+from .maxcube_api.cube import (
+    DAYS,
+    MAX_ROOM_PERIODS,
+    ROOM_TEMPERATURE_SETTINGS,
+    MaxCube,
+    normalize_programme,
+)
 from .maxcube_api.device import MaxDevice
+from .maxcube_api.room import MaxRoom
 
 _LOGGER = logging.getLogger(__name__)
 SCHEDULE_READBACK_DELAY = 5 * 60
@@ -33,6 +40,7 @@ class CubeSnapshot:
     duty_cycle: int | None
     free_slots: int | None
     devices: dict[str, MaxDevice]
+    rooms: list[MaxRoom]
 
 
 @dataclass
@@ -67,6 +75,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         self._schedule_lock = AsyncLock()
         self._schedule_writes: dict[tuple[str, str], ScheduleWrite] = {}
         self._offset_readback_at: float | None = None
+        self._room_temperature_readbacks: dict[int, float] = {}
         self._cancel_schedule_readback: Callable[[], None] | None = None
         # A cancelled coroutine may leave an executor job running.
         self._lock = Lock()
@@ -96,13 +105,175 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
                     self._cube.disconnect()
                 self._cube.update()
 
-            return CubeSnapshot(
-                self._cube.serial,
-                self._cube.firmware_version,
-                self._cube.duty_cycle,
-                self._cube.free_slots,
-                {device.serial: deepcopy(device) for device in self._cube.devices},
-            )
+            return self._snapshot()
+
+    def _snapshot(self) -> CubeSnapshot:
+        return CubeSnapshot(
+            self._cube.serial,
+            self._cube.firmware_version,
+            self._cube.duty_cycle,
+            self._cube.free_slots,
+            {device.serial: deepcopy(device) for device in self._cube.devices},
+            deepcopy(self._cube.rooms),
+        )
+
+    async def async_read_room_programmes(self) -> CubeSnapshot:
+        """Return a fresh Cube configuration, including each device's programme."""
+        try:
+            snapshot = await self._async_run(self._read, True)
+        except (OSError, ValueError) as err:
+            raise HomeAssistantError(f"Could not read MAX! Cube configuration: {err}") from err
+        self.async_set_updated_data(snapshot)
+        return snapshot
+
+    async def async_set_room_programme(
+        self, room_id: int, changes: dict, expected: dict, members: list[str]
+    ) -> dict[str, str]:
+        """Write changed days once and queue verification for each room thermostat."""
+        if not changes or changes.keys() - set(DAYS) or changes.keys() != expected.keys():
+            raise HomeAssistantError("Supply the edited days and the original values for each day")
+        try:
+            changes = {
+                day: normalize_programme(points, maximum=MAX_ROOM_PERIODS, native_limits=True)
+                for day, points in changes.items()
+            }
+        except (TypeError, ValueError, OverflowError) as err:
+            raise HomeAssistantError(str(err)) from err
+
+        async with self._schedule_lock:
+            if self._closing:
+                raise HomeAssistantError("MAX! Cube is closing")
+            try:
+                snapshot, serials, results = await self._async_run(
+                    self._write_room_programme, room_id, changes, expected, members
+                )
+            except (OSError, ValueError) as err:
+                raise HomeAssistantError(f"Could not prepare MAX! Cube room: {err}") from err
+            self.async_set_updated_data(snapshot)
+            deadline = self.hass.loop.time() + SCHEDULE_READBACK_DELAY
+            for day, status in results.items():
+                if status == "not_sent":
+                    continue
+                for serial in serials:
+                    self._schedule_writes[serial, day] = ScheduleWrite(
+                        changes[day], None if status == "confirmed" else deadline, status
+                    )
+            self._schedule_readback()
+            return results
+
+    def _write_room_programme(self, room_id, changes, expected, members):
+        with self._lock:
+            cube = self._cube
+            if self._closed or cube is None:
+                raise OSError("Connection is closed")
+            persistent = cube.use_persistent_connection
+            cube.disconnect()
+            cube.use_persistent_connection = True
+            try:
+                cube.update()
+                if not cube.metadata_reported:
+                    raise ValueError("The Cube did not return its room configuration")
+                room = cube.room_by_id(room_id)
+                devices = room.thermostats(cube.devices) if room is not None and room.id else []
+                source = next((device for device in devices if device.programme_reported), None)
+                if source is None:
+                    raise ValueError("There is no readable thermostat programme in this room")
+                serials = [device.serial for device in devices]
+                if serials != members:
+                    raise ValueError("The room membership changed. Read the room again before saving")
+                for day in changes:
+                    if any(
+                        (write := self._schedule_writes.get((serial, day))) is not None
+                        and write.check_at is not None
+                        for serial in serials
+                    ):
+                        raise ValueError(f"A {day} programme write is still being verified")
+                    if source.programme.get(day) != expected[day]:
+                        raise ValueError(f"The {day} programme changed. Read the room again before saving")
+                results = dict.fromkeys(changes, "not_sent")
+                needs_write = []
+                for day in DAYS:
+                    if day not in changes:
+                        continue
+                    if all(
+                        device.programme_reported and device.programme.get(day) == changes[day]
+                        for device in devices
+                    ):
+                        results[day] = "confirmed"
+                    else:
+                        needs_write.append(day)
+                if needs_write:
+                    cube.wake_room_for_configuration(room.id)
+                for day in needs_write:
+                    try:
+                        accepted = cube.set_room_programme(room, devices[0], day, changes[day])
+                    except (OSError, ValueError):
+                        _LOGGER.warning("MAX! Cube did not acknowledge room %s on %s", room.id, day)
+                        results[day] = "delivery_unknown"
+                        break
+                    if not accepted:
+                        results[day] = "rejected"
+                        break
+                    results[day] = "pending"
+                return self._snapshot(), serials, results
+            finally:
+                cube.use_persistent_connection = persistent
+                if not persistent:
+                    cube.disconnect()
+
+    async def async_set_room_temperature(self, room_id: int, key: str, value: float) -> None:
+        """Set a room configuration value and refresh the member thermostats."""
+        async with self._schedule_lock:
+            if self._closing:
+                raise HomeAssistantError("MAX! Cube is closing")
+            if room_id in self._room_temperature_readbacks or self._offset_readback_at is not None:
+                raise HomeAssistantError("A temperature setting is still being verified")
+            room = next((room for room in self.data.rooms if room.id == room_id), None)
+            if room is None:
+                raise HomeAssistantError("The MAX! Cube room is unavailable")
+            members = [device.serial for device in room.thermostats(self.data.devices.values())]
+            try:
+                accepted = await self._async_run(
+                    self._write_room_temperature, room_id, members, key, value
+                )
+            except (OSError, ValueError) as err:
+                raise HomeAssistantError(f"Could not complete the room temperature command: {err}") from err
+            finally:
+                await self.async_refresh()
+
+            index = ROOM_TEMPERATURE_SETTINGS[key]
+            if not self.last_update_success or any(
+                (device := self.data.devices.get(serial)) is None
+                or not device.temperature_config_reported
+                or device.temperature_config[index] != round(value * 2)
+                for serial in members
+            ):
+                self._room_temperature_readbacks[room_id] = (
+                    self.hass.loop.time() + SCHEDULE_READBACK_DELAY
+                )
+                self._schedule_readback()
+            if not accepted:
+                raise HomeAssistantError("The Cube rejected a thermostat write. Check the room values.")
+
+    def _write_room_temperature(self, room_id, members, key, value):
+        with self._lock:
+            cube = self._cube
+            if self._closed or cube is None:
+                raise OSError("Connection is closed")
+            persistent = cube.use_persistent_connection
+            cube.disconnect()
+            cube.use_persistent_connection = True
+            try:
+                cube.update()
+                room = cube.room_by_id(room_id)
+                if not cube.metadata_reported or room is None or not room.id:
+                    raise ValueError("The Cube did not return this room")
+                if [device.serial for device in room.thermostats(cube.devices)] != members:
+                    raise ValueError("The room membership changed")
+                return cube.set_room_temperature_setting(room, key, value)
+            finally:
+                cube.disconnect()
+                cube.use_persistent_connection = persistent
 
     async def async_write(
         self,
@@ -155,6 +326,9 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         async with self._schedule_lock:
             if self._closing:
                 raise HomeAssistantError("MAX! Cube is closing")
+            device = self.data.devices.get(serial)
+            if device is not None and device.room_id in self._room_temperature_readbacks:
+                raise HomeAssistantError("A temperature setting is still being verified")
             await self.async_write(serial, write, refresh_configuration=True)
             device = self.data.devices.get(serial)
             if (
@@ -227,6 +401,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         ]
         if self._offset_readback_at is not None:
             deadlines.append(self._offset_readback_at)
+        deadlines.extend(self._room_temperature_readbacks.values())
         deadline = min(deadlines, default=None)
         if deadline is not None:
             self._cancel_schedule_readback = async_call_later(
@@ -248,7 +423,13 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
             offset_due = self._offset_readback_at is not None and self._offset_readback_at <= current
             if offset_due:
                 self._offset_readback_at = None
-            if due or offset_due:
+            temperature_due = [
+                room for room, deadline in self._room_temperature_readbacks.items()
+                if deadline <= current
+            ]
+            for room in temperature_due:
+                del self._room_temperature_readbacks[room]
+            if due or offset_due or temperature_due:
                 try:
                     snapshot = await self._async_run(self._read, True)
                 except (OSError, ValueError) as err:
