@@ -34,6 +34,9 @@ RF_NULL_ADDRESS = "000000"
 DEFAULT_PORT = 62910
 BOOST_DURATIONS = (0, 5, 10, 15, 20, 25, 30, 60)
 MAX_WRITABLE_PERIODS = 7
+MIN_TEMPERATURE_OFFSET = -3.5
+MAX_TEMPERATURE_OFFSET = 3.5
+TEMPERATURE_OFFSET_STEP = 0.5
 DAYS = [
     "saturday",
     "sunday",
@@ -63,6 +66,7 @@ class MaxCube(MaxDevice):
         self.duty_cycle = None
         self.free_slots = None
         self._has_metadata = False
+        self._identity_reported = False
         self.devices = []
         self.rooms = []
         self._now: Callable[[], datetime] = now
@@ -96,9 +100,15 @@ class MaxCube(MaxDevice):
                 logger.info(" --- " + str(device))
 
     def update(self):
+        self._identity_reported = False
         for device in self.devices:
             device.programme_reported = False
-        self.__parse_responses(self.__commander.update())
+            device.temperature_config_reported = False
+        try:
+            self.__parse_responses(self.__commander.update())
+        except (OSError, ValueError):
+            self.disconnect()
+            raise
 
     def get_devices(self):
         return self.devices
@@ -159,16 +169,34 @@ class MaxCube(MaxDevice):
             device.eco_temperature = data[19] / 2
             device.max_temperature = data[20] / 2
             device.min_temperature = data[21] / 2
-            if len(data) >= 211:
-                device.programme = get_programme(data[29:211])
+            # The wall thermostat stores offset/window values after its week profile.
+            programme_start = 22 if device.is_wallthermostat() else 29
+            programme_end = programme_start + 182
+            if len(data) >= programme_end:
+                device.programme = get_programme(data[programme_start:programme_end])
                 device.programme_reported = True
+
+            if device.is_wallthermostat():
+                config = data[18:22] + data[programme_end : programme_end + 2] + b"\0"
+            else:
+                config = data[18:25]
+            if (
+                len(config) == 7
+                and data[0] == len(data) - 1
+                and self.parse_rf_address(data[1:4]) == device.rf_address
+                and data[4] == device.type
+                and data[8:18] == device.serial.encode("utf-8")
+                and config[4] <= 14
+            ):
+                device.temperature_config = config
+                device.temperature_config_reported = True
+                device.settings["temperature_offset"] = config[4] / 2 + MIN_TEMPERATURE_OFFSET
 
         if device.is_thermostat():
             device.valve_config = data[25:29]
             boost_duration = data[25] >> 5
             decalcification_day = data[26] >> 5
-            device.settings = {
-                "temperature_offset": (data[22] - 7) / 2,
+            device.settings.update({
                 "window_open_temperature": data[23] / 2,
                 "window_open_duration_minutes": data[24] * 5,
                 "boost_duration_minutes": BOOST_DURATIONS[boost_duration],
@@ -177,7 +205,7 @@ class MaxCube(MaxDevice):
                 "decalcification_hour": data[26] & 31,
                 "maximum_valve_position": round(data[27] * 100 / 255, 1),
                 "valve_offset": round(data[28] * 100 / 255, 1),
-            }
+            })
         elif device.is_windowshutter():
             device.initialized = data[5]
 
@@ -185,12 +213,15 @@ class MaxCube(MaxDevice):
         tokens = message.split(",")
         if len(tokens) < 3 or not tokens[0] or len(tokens[1]) != 6 or len(tokens[2]) != 4:
             raise ValueError("Invalid MAX! Cube identity message")
+        if self.serial is not None and tokens[0] != self.serial:
+            raise ValueError("A different MAX! Cube answered at the configured address")
         self.serial = tokens[0]
         self.rf_address = tokens[1]
         self.firmware_version = format_firmware(tokens[2])
         if len(tokens) >= 7:
             self.duty_cycle = parse_optional_hex(tokens[5], maximum=100)
             self.free_slots = parse_optional_hex(tokens[6], maximum=0xFF)
+        self._identity_reported = True
 
     def parse_m_message(self, message):
         logger.debug("Parsing m_message: " + message)
@@ -380,6 +411,47 @@ class MaxCube(MaxDevice):
         address = header + thermostat.rf_address + to_hex(thermostat.room_id)
         weekday = n_from_day_of_week(day)
         return self._send_radio(address + to_hex(weekday) + "".join(encoded))
+
+    def set_temperature_offset(self, thermostat, offset: float) -> bool:
+        """Change only the offset byte in a freshly read thermostat configuration."""
+        if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
+            raise ValueError("Select a MAX! thermostat")
+        if (
+            not isfinite(offset)
+            or not MIN_TEMPERATURE_OFFSET <= offset <= MAX_TEMPERATURE_OFFSET
+            or offset % TEMPERATURE_OFFSET_STEP
+        ):
+            raise ValueError("Temperature offset must be between -3.5 and 3.5 °C in 0.5 °C steps")
+
+        address, serial, kind = thermostat.rf_address, thermostat.serial, thermostat.type
+        self.disconnect()
+        persistent = self.use_persistent_connection
+        # Keep the read and write on the same connection even in short-lived mode.
+        self.use_persistent_connection = True
+        try:
+            self.update()
+            device = self.device_by_rf(address)
+            if (
+                not self._identity_reported
+                or device is None
+                or device.serial != serial
+                or device.type != kind
+                or not device.temperature_config_reported
+            ):
+                raise ValueError("The Cube did not return this thermostat's temperature configuration")
+
+            config = device.temperature_config
+            encoded = int((offset - MIN_TEMPERATURE_OFFSET) / TEMPERATURE_OFFSET_STEP)
+            if config[4] == encoded:
+                return True
+
+            payload = config[:4] + bytes((encoded,)) + config[5:]
+            command = "000011000000" + address + to_hex(device.room_id) + payload.hex()
+            return self._send_radio(command)
+        finally:
+            self.use_persistent_connection = persistent
+            if not persistent:
+                self.disconnect()
 
     def set_boost_configuration(self, thermostat, duration, valve_position=None):
         """Change Boost parameters while preserving the other valve settings."""

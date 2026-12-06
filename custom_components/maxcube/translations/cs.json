@@ -35,6 +35,13 @@
       }
     }
   },
+  "entity": {
+    "number": {
+      "temperature_offset": {
+        "name": "Korekce teploty"
+      }
+    }
+  },
   "services": {
     "get_weekly_schedule": {
       "name": "Načíst týdenní program",

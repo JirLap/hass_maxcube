@@ -40,6 +40,8 @@ class MaxDevice(object):
         self.holiday_until = None
         self.temperature_reported_at = None
         self.settings = {}
+        self.temperature_config = None
+        self.temperature_config_reported = False
         self.valve_config = None
 
     @property

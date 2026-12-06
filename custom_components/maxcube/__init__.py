@@ -15,7 +15,7 @@ from .coordinator import MaxCubeCoordinator
 from .entity import cube_device_info
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.SENSOR]
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.NUMBER, Platform.SENSOR]
 type MaxCubeConfigEntry = ConfigEntry[MaxCubeCoordinator]
 
 

@@ -10,6 +10,12 @@ In **Settings → Marketplace**, add `JirLap/hass_maxcube` as a custom integrati
 For a development version, copy `custom_components/maxcube` from the chosen branch into the Home Assistant configuration directory and restart. For a new setup, add **eQ-3 MAX! Custom** under **Settings → Devices & services** and enter the Cube's host and port. Existing custom config entries and entity unique IDs are reused.
 <!-- ha-marketplace:exclude-end -->
 
+## Temperature offset
+
+Open the thermostat or radiator valve in **Settings → Devices & services** and find **Temperature offset** in its **Configuration** section. The offset is stored in the device and ranges from −3.5 to +3.5 °C in 0.5 °C steps. The setting is available after the Cube reports the device's temperature configuration.
+
+The integration reads a fresh configuration before sending a change and copies the other thermostat settings into the same command. It displays the value reported by the Cube, which may take a few minutes to reflect a change. The packet layouts are cross-checked against the [community protocol notes](https://github.com/Bouni/max-cube-protocol/blob/master/S-Message.md#command-11-temperature-setting), [MAX! Home Automation](https://github.com/dmitry-kazakov/max_home_automation/blob/main/gnat-sockets-connection_state_machine-elv_max_cube_client.adb#L4988-L5164), and the [FHEM parser](https://github.com/fhem/fhem-mirror/blob/master/fhem/FHEM/00_MAXLAN.pm#L589-L623). Some older wall thermostat firmware leaves the offset fields out of its reply, so the control is unavailable there.
+
 ## Timers on MAX! devices
 
 | Action | Behavior |

@@ -38,12 +38,30 @@ def make_meta():
     return Message("M", "00,01," + base64.b64encode(data).decode())
 
 
-def make_configuration(programme=PROGRAMME):
+def make_configuration(programme=PROGRAMME, *, offset=7, comfort=0x2A):
     data = bytearray(29)
+    data[1:6] = HEAD + b"\x01\x01"
     data[6] = 0x11
+    data[8:18] = b"HEAD000001"
     data[18:29] = bytes.fromhex("2A243C0A071803320CFF00")
+    data[18] = comfort
+    data[22] = offset
     data.extend(programme)
+    data[0] = len(data) - 1
     return Message("C", HEAD.hex() + "," + base64.b64encode(data).decode())
+
+
+def make_wall_configuration(*, offset=5):
+    data = bytearray(22)
+    data[1:6] = WALL + b"\x03\x01"
+    data[6] = 0x10 if offset is None else 0x12
+    data[8:18] = b"WALL000001"
+    data[18:22] = bytes.fromhex("2A243C0A")
+    data.extend(bytes.fromhex("5720") * 91)
+    if offset is not None:
+        data.extend((offset, 0x16, 0x23))
+    data[0] = len(data) - 1
+    return Message("C", WALL.hex() + "," + base64.b64encode(data).decode())
 
 
 def make_status():
@@ -61,6 +79,7 @@ class FakeBridge:
             Message("H", "CUBE000001,AAAAAA,0113,00000000,00000000,00,32"),
             make_meta(),
             make_configuration(),
+            make_wall_configuration(),
             make_status(),
         ]
         self.sent = []
@@ -227,6 +246,71 @@ class MaxCubeTest(unittest.TestCase):
         cube = MaxCube("fake")
         self.assertTrue(cube.set_boost_configuration(cube.devices[0], 10, 80))
         self.assertEqual(self.bridge.sent[0].hex(), "000012000000abcdef01500cff00")
+
+    def test_radiator_offset_preserves_fresh_comfort_and_other_settings(self):
+        cube = MaxCube("fake")
+        radiator = cube.device_by_rf(HEAD.hex().upper())
+        self.assertEqual(radiator.settings["temperature_offset"], 0)
+        # A separate controller changed comfort since the last read.
+        self.bridge.initial_messages[2] = make_configuration(comfort=0x2B)
+        self.assertTrue(cube.set_temperature_offset(radiator, -2))
+        self.assertEqual(self.bridge.sent[0].hex(), "000011000000abcdef012b243c0a031803")
+        self.assertEqual(radiator.settings["temperature_offset"], 0)
+        self.assertTrue(self.bridge.connections[0].closed)
+
+    def test_wall_offset_uses_the_fields_following_its_week_programme(self):
+        cube = MaxCube("fake")
+        wall = cube.device_by_rf(WALL.hex().upper())
+        self.assertEqual(wall.settings["temperature_offset"], -1)
+        self.assertEqual(wall.programme["monday"], [{"temp": 21.5, "until": "24:00"}])
+        self.assertTrue(cube.set_temperature_offset(wall, 1.5))
+        self.assertEqual(self.bridge.sent[0].hex(), "000011000000112233012a243c0a0a1600")
+
+    def test_old_wall_firmware_can_report_a_programme_without_an_offset(self):
+        self.bridge.initial_messages[3] = make_wall_configuration(offset=None)
+        cube = MaxCube("fake")
+        wall = cube.device_by_rf(WALL.hex().upper())
+        self.assertEqual(wall.programme["monday"], [{"temp": 21.5, "until": "24:00"}])
+        self.assertIsNone(wall.settings.get("temperature_offset"))
+        with self.assertRaisesRegex(ValueError, "did not return"):
+            cube.set_temperature_offset(wall, 1)
+        self.assertFalse(self.bridge.sent)
+
+    def test_short_lived_mode_uses_one_connection_for_offset_read_and_write(self):
+        cube = MaxCube("fake", persistent=False)
+        radiator = cube.device_by_rf(HEAD.hex().upper())
+        self.assertTrue(cube.set_temperature_offset(radiator, 1))
+        self.assertEqual(len(self.bridge.connections), 2)
+        self.assertTrue(all(peer.closed for peer in self.bridge.connections))
+        self.assertFalse(cube.use_persistent_connection)
+
+    def test_offset_write_requires_fresh_configuration_from_the_same_cube(self):
+        cube = MaxCube("fake")
+        radiator = cube.device_by_rf(HEAD.hex().upper())
+        self.bridge.initial_messages.pop(2)
+        with self.assertRaisesRegex(ValueError, "did not return"):
+            cube.set_temperature_offset(radiator, 1)
+        self.assertTrue(radiator.temperature_config)
+        self.assertFalse(radiator.temperature_config_reported)
+
+        self.bridge.initial_messages[0] = Message(
+            "H", "CUBE000002,AAAAAA,0113,00000000,00000000,00,32"
+        )
+        with self.assertRaisesRegex(ValueError, "different MAX! Cube"):
+            cube.set_temperature_offset(radiator, 1)
+        with self.assertRaisesRegex(ValueError, "different MAX! Cube"):
+            cube.update()
+        self.assertEqual(cube.serial, "CUBE000001")
+        self.assertFalse(self.bridge.sent)
+
+    def test_unchanged_or_invalid_offset_sends_no_telegram(self):
+        cube = MaxCube("fake")
+        radiator = cube.device_by_rf(HEAD.hex().upper())
+        self.assertTrue(cube.set_temperature_offset(radiator, 0))
+        for invalid in (-4, -0.25, 4):
+            with self.subTest(offset=invalid), self.assertRaises(ValueError):
+                cube.set_temperature_offset(radiator, invalid)
+        self.assertFalse(self.bridge.sent)
 
     def test_date_round_trips_with_documented_example(self):
         end = datetime(2011, 8, 29, 2)

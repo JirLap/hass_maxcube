@@ -66,6 +66,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         self._operation_lock = AsyncLock()
         self._schedule_lock = AsyncLock()
         self._schedule_writes: dict[tuple[str, str], ScheduleWrite] = {}
+        self._offset_readback_at: float | None = None
         self._cancel_schedule_readback: Callable[[], None] | None = None
         # A cancelled coroutine may leave an executor job running.
         self._lock = Lock()
@@ -146,6 +147,25 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
                             self._cube.disconnect()
             raise OSError("Device did not report in the latest update")
 
+    async def async_set_temperature_offset(self, serial: str, offset: float) -> None:
+        """Set a thermostat offset and read its configuration back."""
+        def write(cube: MaxCube, device: MaxDevice) -> bool:
+            return cube.set_temperature_offset(device, offset)
+
+        async with self._schedule_lock:
+            if self._closing:
+                raise HomeAssistantError("MAX! Cube is closing")
+            await self.async_write(serial, write, refresh_configuration=True)
+            device = self.data.devices.get(serial)
+            if (
+                not self.last_update_success
+                or device is None
+                or not device.temperature_config_reported
+                or device.settings.get("temperature_offset") != offset
+            ):
+                self._offset_readback_at = self.hass.loop.time() + SCHEDULE_READBACK_DELAY
+                self._schedule_readback()
+
     async def async_set_day_schedule(
         self, serial: str, day: str, periods: list[dict], *, dry_run: bool = False
     ) -> str:
@@ -202,16 +222,18 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
     def _schedule_readback(self) -> None:
         if self._closing or self._cancel_schedule_readback is not None:
             return
-        deadline = min(
-            (write.check_at for write in self._schedule_writes.values() if write.check_at is not None),
-            default=None,
-        )
+        deadlines = [
+            write.check_at for write in self._schedule_writes.values() if write.check_at is not None
+        ]
+        if self._offset_readback_at is not None:
+            deadlines.append(self._offset_readback_at)
+        deadline = min(deadlines, default=None)
         if deadline is not None:
             self._cancel_schedule_readback = async_call_later(
-                self.hass, max(0, deadline - self.hass.loop.time()), self._async_check_schedules
+                self.hass, max(0, deadline - self.hass.loop.time()), self._async_check_configuration
             )
 
-    async def _async_check_schedules(self, _now: datetime) -> None:
+    async def _async_check_configuration(self, _now: datetime) -> None:
         """Read configuration once for the due writes without sending any radio command."""
         async with self._schedule_lock:
             self._cancel_schedule_readback = None
@@ -223,7 +245,10 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
                 for key, write in self._schedule_writes.items()
                 if write.check_at is not None and write.check_at <= current
             }
-            if due:
+            offset_due = self._offset_readback_at is not None and self._offset_readback_at <= current
+            if offset_due:
+                self._offset_readback_at = None
+            if due or offset_due:
                 try:
                     snapshot = await self._async_run(self._read, True)
                 except (OSError, ValueError) as err:

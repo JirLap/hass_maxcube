@@ -35,6 +35,13 @@
       }
     }
   },
+  "entity": {
+    "number": {
+      "temperature_offset": {
+        "name": "Temperature offset"
+      }
+    }
+  },
   "services": {
     "get_weekly_schedule": {
       "name": "Read weekly schedule",
