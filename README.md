@@ -15,11 +15,15 @@ For a development version, copy `custom_components/maxcube` from the chosen bran
 | Action | Behavior |
 | --- | --- |
 | `maxcube.set_holiday` | Hold a temperature in °C until a future date and time on a full or half hour. Affects thermostats in the selected device's MAX! room. |
-| `maxcube.get_weekly_schedule` | Return the weekly programme last read from the Cube for the selected thermostat. |
-| `maxcube.set_day_schedule` | Write one day to the selected thermostat. Enter 1–13 consecutive periods, with temperatures in 0.5 °C steps and end times in 5-minute steps. End the last period at `24:00`. |
+| `maxcube.get_weekly_schedule` | Return the weekly programme last read from the Cube and the status of recent writes. The reader supports up to 13 periods per day. |
+| `maxcube.set_day_schedule` | Write one day to the selected thermostat. Enter 1–7 consecutive periods, with temperatures in 0.5 °C steps and end times in 5-minute steps. End the last period at `24:00`. |
 | `maxcube.configure_boost` | Set the radiator's native Boost duration to 0, 5, 10, 15, 20, 25, 30 or 60 minutes and optionally set the valve opening in 5% steps. Use the Boost climate preset to start it. |
 
-The thermostat's firmware runs these timers. A successful write means the Cube accepted the radio command. Check the returned programme or the thermostat when confirming a change, since radio delivery can lag.
+The thermostat's firmware runs these timers. A successful write means the Cube accepted the radio command. For a schedule write, the optional action response can report `pending` or `confirmed`. Home Assistant reads the configuration again after about five minutes. Check `get_weekly_schedule` for `confirmed` (the Cube now reports the requested programme) or `sent_not_confirmed` (the new programme could not be verified). The check only reads from the Cube.
+
+The seven-period write format is backed by [community hardware measurements](https://github.com/Ebenhoeh80/ha-maxcube/blob/v1.9.12/docs/ENGINEERING.md). A second write block for periods 8–13 still needs verification on hardware.
+
+Add `dry_run: true` to validate the input without a radio command. The action returns `validated` when the input passes.
 
 ```yaml
 action: maxcube.set_day_schedule

@@ -214,14 +214,17 @@ class MaxCubeClimate(MaxCubeEntity, ClimateEntity):
 
     async def async_get_weekly_schedule(self):
         """Return the last schedule read from the Cube."""
-        return {"schedule": self.device.programme}
+        return {
+            "schedule": self.device.programme,
+            "write_status": self.coordinator.async_schedule_status(self._serial),
+        }
 
-    async def async_set_day_schedule(self, day, periods) -> None:
-        """Send both schedule blocks and reconnect to read the configuration."""
-        def write(cube, device):
-            return cube.set_programme(device, day, periods)
-
-        await self.coordinator.async_write(self._serial, write, refresh_configuration=True)
+    async def async_set_day_schedule(self, day, periods, dry_run: bool = False) -> dict[str, str]:
+        """Send one day's schedule and arrange a delayed configuration read."""
+        status = await self.coordinator.async_set_day_schedule(
+            self._serial, day, periods, dry_run=dry_run
+        )
+        return {"day": day, "status": status}
 
     async def async_configure_boost(self, duration: int, valve_position: int | None = None) -> None:
         """Set Boost duration and optionally the radiator valve opening."""

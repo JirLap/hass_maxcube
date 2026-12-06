@@ -32,6 +32,7 @@ class MaxDevice(object):
         self.serial = None
         self.battery = None
         self.programme = None
+        self.programme_reported = False
         self.reported = False
         self.link_error = None
         self.panel_locked = None

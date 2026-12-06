@@ -37,16 +37,22 @@
   },
   "services": {
     "get_weekly_schedule": {
-      "name": "Načíst týdenní program"
+      "name": "Načíst týdenní program",
+      "description": "Vrátí týdenní program naposledy načtený z Cube a stav posledních zápisů."
     },
     "set_day_schedule": {
       "name": "Nastavit den týdenního programu",
+      "description": "Odešle až sedm úseků pro jeden den. Po přibližně pěti minutách ověří změnu zpětným čtením z Cube.",
       "fields": {
         "day": {
           "name": "Den v týdnu"
         },
         "periods": {
           "name": "Časové úseky"
+        },
+        "dry_run": {
+          "name": "Pouze zkontrolovat",
+          "description": "Zkontroluje časové úseky bez odeslání příkazu do MAX! Cube."
         }
       }
     },

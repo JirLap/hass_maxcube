@@ -31,6 +31,10 @@ set_day_schedule:
           until: "24:00"
       selector:
         object:
+    dry_run:
+      default: false
+      selector:
+        boolean:
 
 set_holiday:
   target:

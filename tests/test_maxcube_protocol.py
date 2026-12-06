@@ -38,11 +38,11 @@ def make_meta():
     return Message("M", "00,01," + base64.b64encode(data).decode())
 
 
-def make_configuration():
+def make_configuration(programme=PROGRAMME):
     data = bytearray(29)
     data[6] = 0x11
     data[18:29] = bytes.fromhex("2A243C0A071803320CFF00")
-    data.extend(PROGRAMME)
+    data.extend(programme)
     return Message("C", HEAD.hex() + "," + base64.b64encode(data).decode())
 
 
@@ -66,6 +66,8 @@ class FakeBridge:
         self.sent = []
         self.command_statuses = []
         self.connections = []
+        self.duty_cycle = "01"
+        self.free_slots = "31"
 
     def connect(self, host, port, timeout):
         bridge = self
@@ -90,7 +92,7 @@ class FakeBridge:
                     bridge.sent.append(base64.b64decode(message.arg))
                     status = bridge.command_statuses.pop(0) if bridge.command_statuses else "0"
                     if status is not None:
-                        self.incoming.append(Message("S", f"01,{status},31"))
+                        self.incoming.append(Message("S", f"{bridge.duty_cycle},{status},{bridge.free_slots}"))
 
             def close(self):
                 self.closed = True
@@ -152,27 +154,74 @@ class MaxCubeTest(unittest.TestCase):
         cube.update()
         self.assertEqual(len(self.bridge.connections), 2)
 
-    def test_schedule_preserves_half_degrees_and_splits_into_two_blocks(self):
+    def test_schedule_preserves_half_degrees_and_writes_one_seven_period_block(self):
         cube = MaxCube("fake")
         head = cube.devices[0]
         self.assertEqual(get_programme(PROGRAMME)["saturday"], [{"temp": 19.5, "until": "24:00"}])
         self.assertTrue(cube.set_programme(head, "monday", [
             {"temp": 18, "until": "06:00"}, {"temp": 21.5, "until": "24:00"}
         ]))
-        first, second = self.bridge.sent
-        self.assertEqual((len(first), len(second)), (25, 23))
-        self.assertEqual((first[10], second[10]), (DAYS.index("monday"), DAYS.index("monday") | 8))
-        self.assertEqual(first[11:15].hex().upper(), temp_and_time(18, "06:00") + temp_and_time(21.5, "24:00"))
+        first, = self.bridge.sent
+        self.assertEqual(len(first), 25)
+        self.assertEqual(first[10], DAYS.index("monday"))
+        self.assertEqual(
+            first[11:].hex().upper(),
+            temp_and_time(18, "06:00") + temp_and_time(21.5, "24:00") * 6,
+        )
 
-    def test_schedule_reports_partial_failure_and_validates_before_writing(self):
+    def test_schedule_reports_rejection_and_validates_before_writing(self):
         cube = MaxCube("fake")
         head = cube.devices[0]
         with self.assertRaises(ValueError):
             cube.set_programme(head, "tuesday", [{"temp": 18, "until": "06:00"}])
         self.assertFalse(self.bridge.sent)
-        self.bridge.command_statuses = ["0", "1"]
+        self.bridge.command_statuses = ["1"]
         self.assertFalse(cube.set_programme(head, "tuesday", [{"temp": 20, "until": "24:00"}]))
-        self.assertEqual(len(self.bridge.sent), 2)
+        self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_thirteen_periods_can_be_read_but_are_rejected_before_writing(self):
+        periods = [{"temp": 19.5, "until": f"{hour:02}:00"} for hour in range(1, 13)]
+        periods.append({"temp": 20, "until": "24:00"})
+        words = "".join(temp_and_time(slot["temp"], slot["until"]) for slot in periods)
+        self.assertEqual(get_programme(bytes.fromhex(words) * 7)["monday"], periods)
+
+        cube = MaxCube("fake")
+        for too_many in (periods[:7] + periods[-1:], periods):
+            with self.assertRaisesRegex(ValueError, "1 to 7"):
+                cube.set_programme(cube.devices[0], "monday", too_many)
+        self.assertFalse(self.bridge.sent)
+        self.assertTrue(cube.set_programme(cube.devices[0], "monday", periods[:6] + periods[-1:]))
+        self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_a_poll_without_configuration_does_not_confirm_a_cached_programme(self):
+        cube = MaxCube("fake")
+        head = cube.device_by_rf(HEAD.hex().upper())
+        self.assertTrue(head.programme_reported)
+        cube.update()
+        self.assertFalse(head.programme_reported)
+        self.assertEqual(head.programme["monday"], [{"temp": 19.5, "until": "24:00"}])
+        cube.disconnect()
+        cube.update()
+        self.assertTrue(head.programme_reported)
+
+    def test_full_radio_allowance_is_reported_as_one_hundred_percent(self):
+        self.bridge.duty_cycle = "FF"
+        self.bridge.free_slots = "00"
+        self.bridge.command_statuses = ["1"]
+        cube = MaxCube("fake")
+        self.assertFalse(cube.set_programme(
+            cube.devices[0], "monday", [{"temp": 21.5, "until": "24:00"}]
+        ))
+        self.assertEqual((cube.duty_cycle, cube.free_slots), (100, 0))
+
+    def test_unavailable_hello_telemetry_does_not_hide_the_cube(self):
+        self.bridge.initial_messages[0] = Message(
+            "H", "CUBE000001,AAAAAA,0113,00000000,00000000,FF,unknown"
+        )
+        cube = MaxCube("fake")
+        self.assertEqual(cube.serial, "CUBE000001")
+        self.assertEqual((cube.duty_cycle, cube.free_slots), (None, None))
+        self.assertEqual(len(cube.devices), 3)
 
     def test_boost_preserves_unrelated_valve_fields(self):
         cube = MaxCube("fake")

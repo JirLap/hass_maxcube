@@ -33,6 +33,7 @@ RF_FLAG_IS_DEVICE = "00"
 RF_NULL_ADDRESS = "000000"
 DEFAULT_PORT = 62910
 BOOST_DURATIONS = (0, 5, 10, 15, 20, 25, 30, 60)
+MAX_WRITABLE_PERIODS = 7
 DAYS = [
     "saturday",
     "sunday",
@@ -95,6 +96,8 @@ class MaxCube(MaxDevice):
                 logger.info(" --- " + str(device))
 
     def update(self):
+        for device in self.devices:
+            device.programme_reported = False
         self.__parse_responses(self.__commander.update())
 
     def get_devices(self):
@@ -158,6 +161,7 @@ class MaxCube(MaxDevice):
             device.min_temperature = data[21] / 2
             if len(data) >= 211:
                 device.programme = get_programme(data[29:211])
+                device.programme_reported = True
 
         if device.is_thermostat():
             device.valve_config = data[25:29]
@@ -185,8 +189,8 @@ class MaxCube(MaxDevice):
         self.rf_address = tokens[1]
         self.firmware_version = format_firmware(tokens[2])
         if len(tokens) >= 7:
-            self.duty_cycle = int(tokens[5], 16)
-            self.free_slots = int(tokens[6], 16)
+            self.duty_cycle = parse_optional_hex(tokens[5], maximum=100)
+            self.free_slots = parse_optional_hex(tokens[6], maximum=0xFF)
 
     def parse_m_message(self, message):
         logger.debug("Parsing m_message: " + message)
@@ -360,25 +364,22 @@ class MaxCube(MaxDevice):
                 self.duty_cycle = self.__commander.duty_cycle
                 self.free_slots = self.__commander.free_slots
 
-    def set_programme(self, thermostat, day, metadata):
-        """Write both blocks of one day's schedule to the selected thermostat."""
+    def set_programme(self, thermostat, day, metadata, *, force=False):
+        """Write one day's programme in the seven-period format tested on a Cube."""
         if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
             raise ValueError("Select a MAX! thermostat")
         if day not in DAYS:
             raise ValueError(f"Unknown weekday: {day}")
         points = normalize_programme(metadata)
-        if thermostat.programme.get(day) == points:
+        if not force and thermostat.programme.get(day) == points:
             return True
 
         encoded = [temp_and_time(point["temp"], point["until"]) for point in points]
-        encoded.extend([encoded[-1]] * (13 - len(encoded)))
+        encoded.extend([encoded[-1]] * (MAX_WRITABLE_PERIODS - len(encoded)))
         header = UNKNOWN + RF_FLAG_IS_DEVICE + CMD_SET_PROG + RF_NULL_ADDRESS
         address = header + thermostat.rf_address + to_hex(thermostat.room_id)
         weekday = n_from_day_of_week(day)
-        for block, data in ((weekday, encoded[:7]), (weekday | 0x08, encoded[7:])):
-            if not self._send_radio(address + to_hex(block) + "".join(data)):
-                return False
-        return True
+        return self._send_radio(address + to_hex(weekday) + "".join(encoded))
 
     def set_boost_configuration(self, thermostat, duration, valve_position=None):
         """Change Boost parameters while preserving the other valve settings."""
@@ -424,6 +425,15 @@ class MaxCube(MaxDevice):
     @classmethod
     def parse_rf_address(cls, address):
         return "".join("{:02X}".format(x) for x in address)
+
+
+def parse_optional_hex(field, *, maximum):
+    """Treat unavailable or implausible telemetry as unknown."""
+    try:
+        value = int(field, 16)
+    except ValueError:
+        return None
+    return value if 0 <= value <= maximum else None
 
 
 def format_firmware(raw):
@@ -492,8 +502,10 @@ def _parse_until(time):
 
 
 def normalize_programme(points):
-    if not isinstance(points, list) or not 1 <= len(points) <= 13:
-        raise ValueError("Supply from 1 to 13 periods for the day")
+    if not isinstance(points, list) or not 1 <= len(points) <= MAX_WRITABLE_PERIODS:
+        raise ValueError(
+            f"Supply from 1 to {MAX_WRITABLE_PERIODS} periods for the day"
+        )
     normalized = []
     previous_end = 0
     for point in points:

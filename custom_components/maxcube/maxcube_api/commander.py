@@ -52,10 +52,17 @@ class Commander:
             self._connection.send(request)
             reply = self._receive("S", Deadline(REPLY_TIMEOUT))[-1]
             duty_cycle, status, free_slots = reply.arg.split(",")
-            self.duty_cycle = int(duty_cycle, 16)
-            self.free_slots = int(free_slots, 16)
             if status not in {"0", "1"}:
                 raise ValueError(f"Unknown MAX! Cube command status: {status}")
+            duty = int(duty_cycle, 16)
+            slots = int(free_slots, 16)
+            # S:FF,1,00 is observed when the Cube has exhausted its radio allowance.
+            if duty == 0xFF:
+                duty = 100
+            if not 0 <= duty <= 100 or not 0 <= slots <= 0xFF:
+                raise ValueError("Invalid MAX! Cube radio status")
+            self.duty_cycle = duty
+            self.free_slots = slots
             return status == "0"
         except (OSError, ValueError):
             self._close()

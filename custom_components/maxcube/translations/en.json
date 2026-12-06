@@ -37,16 +37,22 @@
   },
   "services": {
     "get_weekly_schedule": {
-      "name": "Read weekly schedule"
+      "name": "Read weekly schedule",
+      "description": "Return the programme last read from the Cube and the status of recent writes."
     },
     "set_day_schedule": {
       "name": "Set one day of the weekly schedule",
+      "description": "Send up to seven periods for one day. The Cube is read again after about five minutes to verify the change.",
       "fields": {
         "day": {
           "name": "Weekday"
         },
         "periods": {
           "name": "Heating periods"
+        },
+        "dry_run": {
+          "name": "Validate only",
+          "description": "Check the periods without sending a command to MAX! Cube."
         }
       }
     },
