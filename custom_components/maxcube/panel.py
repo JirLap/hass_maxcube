@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-import voluptuous as vol
+import probatio as pb
 
 from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
@@ -13,20 +13,6 @@ from .const import DOMAIN
 
 PANEL_PATH = "maxcube-programme"
 SCRIPT_URL = f"/{PANEL_PATH}/room-programme.js"
-READ_SCHEMA = vol.Schema(
-    {vol.Required("entry_id"): str},
-    extra=vol.ALLOW_EXTRA,
-)
-SAVE_SCHEMA = vol.Schema(
-    {
-        vol.Required("entry_id"): str,
-        vol.Required("room_id"): vol.All(int, vol.Range(min=1, max=255)),
-        vol.Required("changes"): dict,
-        vol.Required("expected"): dict,
-        vol.Required("members"): [str],
-    },
-    extra=vol.ALLOW_EXTRA,
-)
 
 
 async def async_setup_panel(hass: HomeAssistant, _component: str) -> None:
@@ -72,15 +58,16 @@ def websocket_cubes(hass, connection, msg):
     )
 
 
-@websocket_api.websocket_command({"type": f"{DOMAIN}/read_rooms"})
+@websocket_api.websocket_command(
+    {
+        pb.Required("type"): f"{DOMAIN}/read_rooms",
+        pb.Required("entry_id"): str,
+    }
+)
 @websocket_api.require_admin
 @websocket_api.async_response
 async def websocket_read_rooms(hass, connection, msg):
     """Return one editable programme per room and verification for its thermostats."""
-    try:
-        msg = READ_SCHEMA(msg)
-    except vol.Invalid as err:
-        raise HomeAssistantError(str(err)) from err
     coordinator = _coordinator(hass, msg["entry_id"])
     snapshot = await coordinator.async_read_room_programmes()
     rooms = []
@@ -116,15 +103,20 @@ async def websocket_read_rooms(hass, connection, msg):
     connection.send_result(msg["id"], rooms)
 
 
-@websocket_api.websocket_command({"type": f"{DOMAIN}/save_programme"})
+@websocket_api.websocket_command(
+    {
+        pb.Required("type"): f"{DOMAIN}/save_programme",
+        pb.Required("entry_id"): str,
+        pb.Required("room_id"): pb.All(int, pb.Range(min=1, max=255)),
+        pb.Required("changes"): dict,
+        pb.Required("expected"): dict,
+        pb.Required("members"): [str],
+    }
+)
 @websocket_api.require_admin
 @websocket_api.async_response
 async def websocket_save_programme(hass, connection, msg):
     """Validate all requested days before sending the room update."""
-    try:
-        msg = SAVE_SCHEMA(msg)
-    except vol.Invalid as err:
-        raise HomeAssistantError(str(err)) from err
     coordinator = _coordinator(hass, msg["entry_id"])
     result = await coordinator.async_set_room_programme(
         msg["room_id"], msg["changes"], msg["expected"], msg["members"]

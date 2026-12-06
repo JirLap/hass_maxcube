@@ -136,15 +136,25 @@ class MaxcubeRoomProgramme extends HTMLElement {
 
   async #loadCubes() {
     this.#cubes = await this.#call("cubes");
-    if (this.#cubes.length) await this.#loadRooms(this.#cubes[0].id);
+    const cube = this.#cubes.find(({ id }) => id === this.#entryId) || this.#cubes[0];
+    if (cube) {
+      await this.#loadRooms(cube.id);
+    } else {
+      this.#entryId = "";
+      this.#rooms = [];
+      this.#chooseRoom(undefined);
+    }
   }
 
-  async #loadRooms(entryId = this.#entryId) {
+  async #loadRooms(entryId) {
+    if (this.#entryId !== entryId) {
+      this.#entryId = entryId;
+      this.#rooms = [];
+      this.#chooseRoom(undefined);
+      this.#render();
+    }
     const rooms = await this.#call("read_rooms", { entry_id: entryId });
-    const selected = this.#entryId === entryId
-      ? rooms.find((room) => room.id === this.#room?.id)
-      : undefined;
-    this.#entryId = entryId;
+    const selected = rooms.find((room) => room.id === this.#room?.id);
     this.#rooms = rooms;
     this.#chooseRoom(selected || rooms[0]);
   }
@@ -276,7 +286,7 @@ class MaxcubeRoomProgramme extends HTMLElement {
         if (this.#canDiscard()) this.#run(() => this.#loadRooms(id));
         else this.#render();
       });
-      cubes.disabled = this.#busy;
+      cubes.disabled = this.#busy || this.#cubes.length === 1;
       toolbar.append(label(labels.cube, cubes));
     }
     if (this.#rooms.length) {
@@ -289,7 +299,7 @@ class MaxcubeRoomProgramme extends HTMLElement {
       toolbar.append(label(labels.room, rooms));
     }
     toolbar.append(this.#button(labels.load, () => {
-      if (this.#canDiscard()) this.#run(() => this.#entryId ? this.#loadRooms() : this.#loadCubes());
+      if (this.#canDiscard()) this.#run(() => this.#loadCubes());
     }));
     main.append(toolbar);
     if (this.#message) {
@@ -298,7 +308,9 @@ class MaxcubeRoomProgramme extends HTMLElement {
       message.setAttribute("role", "alert");
       main.append(message);
     }
-    if (!this.#busy && !this.#room) main.append(node("p", this.#cubes.length ? labels.rooms : labels.none));
+    if (!this.#busy && !this.#message && !this.#room) {
+      main.append(node("p", this.#cubes.length ? labels.rooms : labels.none));
+    }
     if (this.#room && !this.#room.source) main.append(node("p", labels.unreadable));
     if (this.#room?.source) {
       const list = node("ul");
