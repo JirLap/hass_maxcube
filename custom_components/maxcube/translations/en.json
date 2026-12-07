@@ -35,6 +35,11 @@
       }
     }
   },
+  "exceptions": {
+    "boost_unconfirmed": {
+      "message": "MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}."
+    }
+  },
   "entity": {
     "number": {
       "comfort_temperature": {"name": "Comfort temperature"},

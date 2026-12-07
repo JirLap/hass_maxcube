@@ -157,10 +157,9 @@ class MaxCubeClimate(MaxCubeEntity, ClimateEntity):
         return attributes
 
     async def _async_set_target(self, mode, temperature=None, *, until=None):
-        def write(cube, device):
-            return cube.set_temperature_mode(device, temperature, mode, until=until)
-
-        await self.coordinator.async_write(self._serial, write)
+        await self.coordinator.async_set_temperature_mode(
+            self._serial, temperature, mode, until=until
+        )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         await self._async_apply_hvac_mode(hvac_mode, None)

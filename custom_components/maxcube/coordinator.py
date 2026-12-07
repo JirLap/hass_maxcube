@@ -1,6 +1,6 @@
 """Coordinate MAX! Cube communication and publish snapshots to entities."""
 
-from asyncio import Lock as AsyncLock
+from asyncio import Lock as AsyncLock, sleep
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -24,11 +24,13 @@ from .maxcube_api.cube import (
     MaxCube,
     normalize_programme,
 )
-from .maxcube_api.device import MaxDevice
+from .maxcube_api.device import MAX_DEVICE_MODE_BOOST, MaxDevice
 from .maxcube_api.room import MaxRoom
 
 _LOGGER = logging.getLogger(__name__)
 SCHEDULE_READBACK_DELAY = 5 * 60
+BOOST_READBACK_INTERVAL = 3
+BOOST_READBACK_WINDOW = 12
 
 
 @dataclass
@@ -74,6 +76,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         self._operation_lock = AsyncLock()
         self._schedule_lock = AsyncLock()
         self._schedule_writes: dict[tuple[str, str], ScheduleWrite] = {}
+        self._boost_verifications: dict[int | str, object] = {}
         self._offset_readback_at: float | None = None
         self._room_temperature_readbacks: dict[int, float] = {}
         self._cancel_schedule_readback: Callable[[], None] | None = None
@@ -281,6 +284,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         action: Callable[[MaxCube, MaxDevice], bool],
         *,
         refresh_configuration: bool = False,
+        immediate_refresh: bool = False,
     ) -> None:
         """Run an action on the current device and request a readback."""
         try:
@@ -290,7 +294,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         except (OSError, ValueError) as err:
             raise HomeAssistantError(f"MAX! Cube could not complete the command: {err}") from err
         finally:
-            if refresh_configuration:
+            if refresh_configuration or immediate_refresh:
                 await self.async_refresh()
             else:
                 await self.async_request_refresh()
@@ -299,6 +303,77 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
             raise HomeAssistantError(
                 "MAX! Cube rejected at least one command. Check the refreshed device state."
             )
+
+    async def async_set_temperature_mode(
+        self,
+        serial: str,
+        temperature: float | None,
+        mode: int | None,
+        *,
+        until: datetime | None = None,
+    ) -> None:
+        """Send a room climate command and verify a requested Boost."""
+        device = self.data.devices.get(serial)
+        room_id = device.room_id if device is not None else None
+        key = (
+            room_id
+            if room_id and any(room.id == room_id for room in self.data.rooms)
+            else serial
+        )
+        self._boost_verifications.pop(key, None)
+        verify_boost = mode == MAX_DEVICE_MODE_BOOST
+        verification = object()
+        targets: dict[str, str] = {}
+
+        def write(cube: MaxCube, device: MaxDevice) -> bool:
+            if verify_boost:
+                targets.update(
+                    (target.serial, target.name or target.serial)
+                    for target in cube.temperature_command_targets(device)
+                )
+            return cube.set_temperature_mode(device, temperature, mode, until=until)
+
+        if verify_boost:
+            self._boost_verifications[key] = verification
+        try:
+            await self.async_write(serial, write, immediate_refresh=verify_boost)
+            if verify_boost:
+                await self._async_verify_boost(key, verification, targets)
+        finally:
+            if self._boost_verifications.get(key) is verification:
+                del self._boost_verifications[key]
+
+    async def _async_verify_boost(
+        self, key: int | str, verification: object, targets: dict[str, str]
+    ) -> None:
+        """Read thermostat modes without sending any further radio commands."""
+        deadline = self.hass.loop.time() + BOOST_READBACK_WINDOW
+        missing = targets.copy()
+        while not self._closing and self._boost_verifications.get(key) is verification:
+            if self.last_update_success:
+                missing = {
+                    serial: name
+                    for serial, name in missing.items()
+                    if (device := self.data.devices.get(serial)) is None
+                    or not device.reported
+                    or device.mode != MAX_DEVICE_MODE_BOOST
+                }
+            if not missing:
+                return
+
+            remaining = deadline - self.hass.loop.time()
+            if remaining <= 0:
+                devices = ", ".join(missing.values())
+                raise HomeAssistantError(
+                    f"MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}.",
+                    translation_domain=DOMAIN,
+                    translation_key="boost_unconfirmed",
+                    translation_placeholders={"devices": devices},
+                )
+
+            await sleep(min(remaining, BOOST_READBACK_INTERVAL))
+            if not self._closing and self._boost_verifications.get(key) is verification:
+                await self.async_refresh()
 
     def _write(
         self,

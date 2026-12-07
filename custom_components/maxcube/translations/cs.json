@@ -35,6 +35,11 @@
       }
     }
   },
+  "exceptions": {
+    "boost_unconfirmed": {
+      "message": "MAX! Cube přijalo povel Boost. Stav Boost zatím neohlásila tato zařízení: {devices}."
+    }
+  },
   "entity": {
     "number": {
       "comfort_temperature": {"name": "Komfortní teplota"},

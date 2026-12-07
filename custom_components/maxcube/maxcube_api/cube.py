@@ -364,6 +364,12 @@ class MaxCube(MaxDevice):
     def set_mode(self, thermostat, mode):
         return self.set_temperature_mode(thermostat, None, mode)
 
+    def temperature_command_targets(self, thermostat):
+        """Return the thermostats addressed by a room climate command."""
+        room = self.room_by_id(thermostat.room_id)
+        devices = self.devices_by_room(room) if room is not None and room.id else [thermostat]
+        return [device for device in devices if device.is_thermostat() or device.is_wallthermostat()]
+
     def set_temperature_mode(self, thermostat, temperature, mode, *, until=None):
         """Set a temperature or mode on thermostats in the selected room."""
         if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
@@ -389,10 +395,7 @@ class MaxCube(MaxDevice):
                 raise ValueError("The holiday mode needs an end date and time")
             target += encode_holiday_until(end, self._now()).hex()
 
-        room = self.room_by_id(thermostat.room_id)
-        devices = self.devices_by_room(room) if room is not None and room.id else [thermostat]
-        thermostats = [device for device in devices if device.is_thermostat() or device.is_wallthermostat()]
-        for device in thermostats:
+        for device in self.temperature_command_targets(thermostat):
             command = "000040000000" + device.rf_address + to_hex(device.room_id) + target
             try:
                 accepted = self._send_radio(command)

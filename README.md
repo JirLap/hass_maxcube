@@ -35,6 +35,8 @@ The integration reads a fresh configuration before sending a change and copies t
 
 The thermostat's firmware runs these timers. A successful write means the Cube accepted the radio command. For a schedule write, the optional action response can report `pending` or `confirmed`. Home Assistant reads the configuration again after about five minutes. Check `get_weekly_schedule` for `confirmed` (the Cube now reports the requested programme) or `sent_not_confirmed` (the new programme could not be verified). The check only reads from the Cube.
 
+After accepting the Boost preset, the Cube is read immediately. If thermostats still report their previous state, the integration checks again every few seconds for about 12 seconds. If any thermostat still has not reported Boost, Home Assistant identifies it in the action error. A later update can still show Boost. The verification only reads from the Cube.
+
 The existing device action uses the seven-period format backed by [community hardware measurements](https://github.com/Ebenhoeh80/ha-maxcube/blob/v1.9.12/docs/ENGINEERING.md). Use the room editor for longer days.
 
 Add `dry_run: true` to validate the input without a radio command. The action returns `validated` when the input passes.
