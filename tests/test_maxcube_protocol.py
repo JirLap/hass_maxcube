@@ -18,6 +18,7 @@ from maxcube_api.cube import (
     get_programme,
     temp_and_time,
 )
+from maxcube_api.device import MAX_DEVICE_MODE_BOOST
 from maxcube_api.message import Message
 
 HEAD = bytes.fromhex("ABCDEF")
@@ -166,6 +167,30 @@ class MaxCubeTest(unittest.TestCase):
         self.assertEqual([frame[6:9] for frame in self.bridge.sent], [HEAD, WALL])
         self.assertEqual([frame[10:] for frame in self.bridge.sent], [bytes.fromhex("A7C61A1F")] * 2)
         self.assertEqual((cube.duty_cycle, cube.free_slots), (1, 49))
+
+    def test_standalone_boost_tries_direct_mode_after_explicit_rejection(self):
+        cube = MaxCube("fake")
+        head = cube.device_by_rf(HEAD.hex().upper())
+        head.target_temperature = 21.5
+        cube.device_by_rf(WALL.hex().upper()).room_id = 2
+        self.bridge.command_statuses = ["1", "0"]
+        self.bridge.duty_cycle = "18"
+
+        self.assertTrue(cube.set_mode(head, MAX_DEVICE_MODE_BOOST))
+        self.assertEqual(self.bridge.sent, [
+            bytes.fromhex("000040000000ABCDEF01EB"),
+            bytes.fromhex("000040000000ABCDEF00C0"),
+        ])
+
+    def test_standalone_boost_does_not_retry_when_cube_has_no_slots(self):
+        cube = MaxCube("fake")
+        head = cube.device_by_rf(HEAD.hex().upper())
+        cube.device_by_rf(WALL.hex().upper()).room_id = 2
+        self.bridge.command_statuses = ["1"]
+        self.bridge.free_slots = "00"
+
+        self.assertFalse(cube.set_mode(head, MAX_DEVICE_MODE_BOOST))
+        self.assertEqual(len(self.bridge.sent), 1)
 
     def test_unanswered_radio_write_is_never_replayed(self):
         cube = MaxCube("fake")

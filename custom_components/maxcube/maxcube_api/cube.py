@@ -9,6 +9,7 @@ from typing import Callable
 from .device import (
     MAX_CUBE,
     MAX_DEVICE_MODE_AUTOMATIC,
+    MAX_DEVICE_MODE_BOOST,
     MAX_DEVICE_MODE_MANUAL,
     MAX_DEVICE_MODE_VACATION,
     MAX_THERMOSTAT,
@@ -27,6 +28,7 @@ from .commander import Commander
 logger = logging.getLogger(__name__)
 
 CMD_SET_PROG = "10"
+CMD_SET_MODE = "40"
 UNKNOWN = "00"
 RF_FLAG_IS_ROOM = "04"
 RF_FLAG_IS_DEVICE = "00"
@@ -378,6 +380,11 @@ class MaxCube(MaxDevice):
             mode = thermostat.mode
         if mode not in range(4):
             raise ValueError("The thermostat mode is unavailable")
+        devices = self.temperature_command_targets(thermostat)
+        standalone_boost = (
+            mode == MAX_DEVICE_MODE_BOOST and temperature is None
+            and thermostat.is_thermostat() and len(devices) == 1
+        )
         if temperature is None:
             temperature = 0 if mode == MAX_DEVICE_MODE_AUTOMATIC else thermostat.target_temperature
         if (
@@ -395,14 +402,28 @@ class MaxCube(MaxDevice):
                 raise ValueError("The holiday mode needs an end date and time")
             target += encode_holiday_until(end, self._now()).hex()
 
-        for device in self.temperature_command_targets(thermostat):
-            command = "000040000000" + device.rf_address + to_hex(device.room_id) + target
+        header = UNKNOWN + RF_FLAG_IS_DEVICE + CMD_SET_MODE + RF_NULL_ADDRESS
+        for device in devices:
+            command = header + device.rf_address + to_hex(device.room_id) + target
             try:
                 accepted = self._send_radio(command)
+                if (
+                    not accepted and standalone_boost and device is thermostat
+                    and self.duty_cycle is not None and self.duty_cycle < 100
+                    and self.free_slots
+                ):
+                    # The directly addressed form has no group ID. Mode-only Boost
+                    # uses setpoint zero, as in FHEM's MAX/MAXLAN transport.
+                    direct_boost = header + device.rf_address + "00" + to_hex(MAX_DEVICE_MODE_BOOST << 6)
+                    if direct_boost != command:
+                        accepted = self._send_radio(direct_boost)
             except (OSError, ValueError) as err:
                 raise OSError(f"{device.name}: delivery could not be confirmed") from err
             if not accepted:
-                logger.warning("MAX! Cube rejected the temperature command for %s", device.name)
+                logger.warning(
+                    "MAX! Cube rejected the temperature command for %s (duty cycle %s%%, %s free slots)",
+                    device.name, self.duty_cycle, self.free_slots,
+                )
                 return False
         return True
 
