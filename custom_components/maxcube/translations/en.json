@@ -38,6 +38,9 @@
   "exceptions": {
     "boost_unconfirmed": {
       "message": "MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}."
+    },
+    "climate_mode_unconfirmed": {
+      "message": "MAX! Cube accepted the mode change, but these devices have not reported it yet: {devices}."
     }
   },
   "entity": {

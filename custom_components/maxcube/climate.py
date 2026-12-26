@@ -21,6 +21,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import MaxCubeConfigEntry
+from .const import OFF_TEMPERATURE
 from .entity import MaxCubeEntity
 from .maxcube_api.device import (
     MAX_DEVICE_MODE_AUTOMATIC,
@@ -30,7 +31,6 @@ from .maxcube_api.device import (
     MODE_NAMES,
 )
 
-OFF_TEMPERATURE = 4.5
 ON_TEMPERATURE = 30.5
 MIN_TEMPERATURE = 5.0
 MAX_TEMPERATURE = 30.0

@@ -38,6 +38,9 @@
   "exceptions": {
     "boost_unconfirmed": {
       "message": "MAX! Cube přijalo povel Boost. Stav Boost zatím neohlásila tato zařízení: {devices}."
+    },
+    "climate_mode_unconfirmed": {
+      "message": "MAX! Cube přijalo změnu režimu. Nový režim zatím neohlásila tato zařízení: {devices}."
     }
   },
   "entity": {

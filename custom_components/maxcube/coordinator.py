@@ -16,7 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.dt import now
 
-from .const import DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN, OFF_TEMPERATURE
 from .maxcube_api.cube import (
     DAYS,
     MAX_ROOM_PERIODS,
@@ -24,13 +24,20 @@ from .maxcube_api.cube import (
     MaxCube,
     normalize_programme,
 )
-from .maxcube_api.device import MAX_DEVICE_MODE_BOOST, MaxDevice
+from .maxcube_api.device import (
+    MAX_DEVICE_MODE_AUTOMATIC,
+    MAX_DEVICE_MODE_BOOST,
+    MAX_DEVICE_MODE_MANUAL,
+    MaxDevice,
+)
 from .maxcube_api.room import MaxRoom
 
 _LOGGER = logging.getLogger(__name__)
 SCHEDULE_READBACK_DELAY = 5 * 60
-BOOST_READBACK_INTERVAL = 3
-BOOST_READBACK_WINDOW = 12
+MODE_READBACK_INTERVAL = 3
+MODE_READBACK_WINDOW = 12
+VALVE_READBACK_INTERVAL = 15
+VALVE_READBACK_WINDOW = 120
 
 
 @dataclass
@@ -76,7 +83,9 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         self._operation_lock = AsyncLock()
         self._schedule_lock = AsyncLock()
         self._schedule_writes: dict[tuple[str, str], ScheduleWrite] = {}
-        self._boost_verifications: dict[int | str, object] = {}
+        self._mode_verifications: dict[int | str, object] = {}
+        self._valve_readback_until = 0.0
+        self._cancel_valve_readback: Callable[[], None] | None = None
         self._offset_readback_at: float | None = None
         self._room_temperature_readbacks: dict[int, float] = {}
         self._cancel_schedule_readback: Callable[[], None] | None = None
@@ -312,7 +321,7 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         *,
         until: datetime | None = None,
     ) -> None:
-        """Send a room climate command and verify a requested Boost."""
+        """Send a room climate command and check the reported mode and valve positions."""
         device = self.data.devices.get(serial)
         room_id = device.room_id if device is not None else None
         key = (
@@ -320,43 +329,59 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
             if room_id and any(room.id == room_id for room in self.data.rooms)
             else serial
         )
-        self._boost_verifications.pop(key, None)
-        verify_boost = mode == MAX_DEVICE_MODE_BOOST
+        self._mode_verifications.pop(key, None)
+        switching_off = mode == MAX_DEVICE_MODE_MANUAL and temperature == OFF_TEMPERATURE
+        confirm_mode = mode == MAX_DEVICE_MODE_BOOST or switching_off or (
+            mode == MAX_DEVICE_MODE_AUTOMATIC and temperature is None
+        )
         verification = object()
         targets: dict[str, str] = {}
 
         def write(cube: MaxCube, device: MaxDevice) -> bool:
-            if verify_boost:
+            if confirm_mode:
                 targets.update(
                     (target.serial, target.name or target.serial)
                     for target in cube.temperature_command_targets(device)
                 )
             return cube.set_temperature_mode(device, temperature, mode, until=until)
 
-        if verify_boost:
-            self._boost_verifications[key] = verification
+        if confirm_mode:
+            self._mode_verifications[key] = verification
         try:
-            await self.async_write(serial, write, immediate_refresh=verify_boost)
-            if verify_boost:
-                await self._async_verify_boost(key, verification, targets)
+            await self.async_write(serial, write, immediate_refresh=confirm_mode)
+            if confirm_mode and mode is not None:
+                self._valve_readback_until = self.hass.loop.time() + VALVE_READBACK_WINDOW
+                self._schedule_valve_readback()
+                await self._async_verify_mode(
+                    key, verification, targets, mode, OFF_TEMPERATURE if switching_off else None
+                )
         finally:
-            if self._boost_verifications.get(key) is verification:
-                del self._boost_verifications[key]
+            if self._mode_verifications.get(key) is verification:
+                del self._mode_verifications[key]
 
-    async def _async_verify_boost(
-        self, key: int | str, verification: object, targets: dict[str, str]
+    async def _async_verify_mode(
+        self,
+        key: int | str,
+        verification: object,
+        targets: dict[str, str],
+        mode: int,
+        expected_temperature: float | None = None,
     ) -> None:
         """Read thermostat modes without sending any further radio commands."""
-        deadline = self.hass.loop.time() + BOOST_READBACK_WINDOW
+        deadline = self.hass.loop.time() + MODE_READBACK_WINDOW
         missing = targets.copy()
-        while not self._closing and self._boost_verifications.get(key) is verification:
+        while not self._closing and self._mode_verifications.get(key) is verification:
             if self.last_update_success:
                 missing = {
                     serial: name
                     for serial, name in missing.items()
                     if (device := self.data.devices.get(serial)) is None
                     or not device.reported
-                    or device.mode != MAX_DEVICE_MODE_BOOST
+                    or device.mode != mode
+                    or (
+                        expected_temperature is not None
+                        and device.target_temperature != expected_temperature
+                    )
                 }
             if not missing:
                 return
@@ -364,16 +389,42 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
             remaining = deadline - self.hass.loop.time()
             if remaining <= 0:
                 devices = ", ".join(missing.values())
+                if mode == MAX_DEVICE_MODE_BOOST:
+                    raise HomeAssistantError(
+                        f"MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}.",
+                        translation_domain=DOMAIN,
+                        translation_key="boost_unconfirmed",
+                        translation_placeholders={"devices": devices},
+                    )
                 raise HomeAssistantError(
-                    f"MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}.",
+                    f"MAX! Cube accepted the mode change, but these devices have not reported it yet: {devices}.",
                     translation_domain=DOMAIN,
-                    translation_key="boost_unconfirmed",
+                    translation_key="climate_mode_unconfirmed",
                     translation_placeholders={"devices": devices},
                 )
 
-            await sleep(min(remaining, BOOST_READBACK_INTERVAL))
-            if not self._closing and self._boost_verifications.get(key) is verification:
+            await sleep(min(remaining, MODE_READBACK_INTERVAL))
+            if not self._closing and self._mode_verifications.get(key) is verification:
                 await self.async_refresh()
+
+    @callback
+    def _schedule_valve_readback(self) -> None:
+        if self._closing or self._cancel_valve_readback is not None:
+            return
+        remaining = self._valve_readback_until - self.hass.loop.time()
+        if remaining > 0:
+            self._cancel_valve_readback = async_call_later(
+                self.hass, min(remaining, VALVE_READBACK_INTERVAL), self._async_read_valves
+            )
+
+    async def _async_read_valves(self, _now: datetime) -> None:
+        """Refresh reported positions after the devices have changed mode."""
+        try:
+            if not self._closing:
+                await self.async_refresh()
+        finally:
+            self._cancel_valve_readback = None
+            self._schedule_valve_readback()
 
     def _write(
         self,
@@ -528,6 +579,9 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
     async def async_close(self) -> None:
         """Close the socket after any ongoing gateway operation."""
         self._closing = True
+        if self._cancel_valve_readback is not None:
+            self._cancel_valve_readback()
+            self._cancel_valve_readback = None
         if self._cancel_schedule_readback is not None:
             self._cancel_schedule_readback()
             self._cancel_schedule_readback = None
