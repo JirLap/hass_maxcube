@@ -28,6 +28,7 @@ from .maxcube_api.device import (
     MAX_DEVICE_MODE_AUTOMATIC,
     MAX_DEVICE_MODE_BOOST,
     MAX_DEVICE_MODE_MANUAL,
+    MODE_NAMES,
     MaxDevice,
 )
 from .maxcube_api.room import MaxRoom
@@ -371,6 +372,8 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
         deadline = self.hass.loop.time() + MODE_READBACK_WINDOW
         missing = targets.copy()
         while not self._closing and self._mode_verifications.get(key) is verification:
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                self._log_mode_readback(key, missing, mode)
             if self.last_update_success:
                 missing = {
                     serial: name
@@ -384,11 +387,13 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
                     )
                 }
             if not missing:
+                _LOGGER.debug("MAX! climate readback confirmed %s for %s", MODE_NAMES[mode], key)
                 return
 
             remaining = deadline - self.hass.loop.time()
             if remaining <= 0:
                 devices = ", ".join(missing.values())
+                _LOGGER.debug("MAX! climate readback timed out waiting for %s on %s", MODE_NAMES[mode], devices)
                 if mode == MAX_DEVICE_MODE_BOOST:
                     raise HomeAssistantError(
                         f"MAX! Cube accepted Boost, but these devices have not reported it yet: {devices}.",
@@ -406,6 +411,23 @@ class MaxCubeCoordinator(DataUpdateCoordinator[CubeSnapshot]):
             await sleep(min(remaining, MODE_READBACK_INTERVAL))
             if not self._closing and self._mode_verifications.get(key) is verification:
                 await self.async_refresh()
+
+    def _log_mode_readback(self, key: int | str, targets: dict[str, str], mode: int) -> None:
+        if not self.last_update_success:
+            _LOGGER.debug("MAX! climate readback failed for %s because the Cube poll failed", key)
+            return
+        for serial, name in targets.items():
+            device = self.data.devices.get(serial)
+            if device is None or not device.reported:
+                _LOGGER.debug("MAX! climate readback for %s: no L: record", name)
+                continue
+            _LOGGER.debug(
+                "MAX! climate readback for %s: expected=%s, reported=%s, setpoint=%s, "
+                "valve=%s, link_error=%s, panel_locked=%s, L record=%s",
+                name, MODE_NAMES[mode], MODE_NAMES.get(device.mode), device.target_temperature,
+                getattr(device, "valve_position", None), device.link_error, device.panel_locked,
+                device.status_frame.hex() if device.status_frame is not None else None,
+            )
 
     @callback
     def _schedule_valve_readback(self) -> None:

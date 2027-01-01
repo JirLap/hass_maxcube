@@ -16,6 +16,7 @@ from .device import (
     MAX_THERMOSTAT_PLUS,
     MAX_WALL_THERMOSTAT,
     MAX_WINDOW_SHUTTER,
+    MODE_NAMES,
     MaxDevice,
 )
 from .room import MaxRoom
@@ -331,6 +332,7 @@ class MaxCube(MaxDevice):
 
         for device in self.devices:
             device.reported = False
+            device.status_frame = None
 
         for device, frame in reported:
             device.reported = True
@@ -342,6 +344,7 @@ class MaxCube(MaxDevice):
                 device.is_open = bool(flags & 3)
                 continue
 
+            device.status_frame = frame
             device.mode = self.resolve_device_mode(flags)
             device.target_temperature = (frame[8] & 0x7F) / 2
             device.holiday_until = None
@@ -421,14 +424,21 @@ class MaxCube(MaxDevice):
             # MAX! Local omits the group ID when targeting an individual device.
             group_id = "00" if direct_auto else to_hex(device.room_id)
             command = header + device.rf_address + group_id + target
+            logger.debug(
+                "MAX! climate command for %s (device firmware %s, Cube firmware %s, room %s): "
+                "mode=%s, setpoint=%s, resume_programme=%s",
+                device.name, device.firmware_version, self.firmware_version, device.room_id,
+                MODE_NAMES[mode], temperature, resume_programme,
+            )
             try:
-                accepted = self._send_radio(command)
+                accepted = self._send_radio(command, log_exchange=True)
                 if (
                     not accepted and fallback is not None and fallback != command
                     and self.duty_cycle is not None and self.duty_cycle < 100
                     and self.free_slots
                 ):
-                    accepted = self._send_radio(fallback)
+                    logger.debug("MAX! climate trying alternate addressing for %s after rejection", device.name)
+                    accepted = self._send_radio(fallback, log_exchange=True)
             except (OSError, ValueError) as err:
                 raise OSError(f"{device.name}: delivery could not be confirmed") from err
             if not accepted:
@@ -439,9 +449,9 @@ class MaxCube(MaxDevice):
                 return False
         return True
 
-    def _send_radio(self, command):
+    def _send_radio(self, command, *, log_exchange=False):
         try:
-            return self.__commander.send_radio_msg(command)
+            return self.__commander.send_radio_msg(command, log_exchange=log_exchange)
         finally:
             if self.__commander.duty_cycle is not None:
                 self.duty_cycle = self.__commander.duty_cycle

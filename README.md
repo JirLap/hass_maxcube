@@ -37,6 +37,8 @@ The thermostat's firmware runs these timers. A successful write means the Cube a
 
 After the Cube accepts Off, Auto or Boost, the integration reads the reported state immediately and checks every few seconds for up to about 12 seconds. If a device has not reported the requested mode, Home Assistant identifies it in the action error. The integration continues reading valve positions for up to two minutes because heads can report their movement after the mode changes. These checks only read from the Cube.
 
+To investigate a climate command, open **Settings → Devices & services → eQ-3 MAX! Custom** and select **Enable debug logging** from the integration menu. Reproduce the problem once and wait for the mode check to finish. Open **Show logs** and search for `MAX! climate` to find the sent command, the Cube's reply, and the reported mode and valve position for each target. Disable debug logging when finished. Share the relevant lines if you need help interpreting them. [Home Assistant debug logging](https://www.home-assistant.io/docs/configuration/troubleshooting/#debug-logs-and-diagnostics)
+
 The existing device action uses the seven-period format backed by [community hardware measurements](https://github.com/Ebenhoeh80/ha-maxcube/blob/v1.9.12/docs/ENGINEERING.md). Use the room editor for longer days.
 
 Add `dry_run: true` to validate the input without a radio command. The action returns `validated` when the input passes.

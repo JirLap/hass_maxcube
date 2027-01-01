@@ -34,6 +34,7 @@ class MaxDevice(object):
         self.programme = None
         self.programme_reported = False
         self.reported = False
+        self.status_frame: bytes | None = None
         self.link_error = None
         self.panel_locked = None
         self.firmware_version = None
