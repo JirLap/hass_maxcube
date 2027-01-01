@@ -18,7 +18,7 @@ from maxcube_api.cube import (
     get_programme,
     temp_and_time,
 )
-from maxcube_api.device import MAX_DEVICE_MODE_BOOST
+from maxcube_api.device import MAX_DEVICE_MODE_AUTOMATIC, MAX_DEVICE_MODE_BOOST
 from maxcube_api.message import Message
 
 HEAD = bytes.fromhex("ABCDEF")
@@ -28,13 +28,17 @@ NOW = datetime(2026, 12, 6, 10)
 PROGRAMME = bytes.fromhex("4F20") * 91
 
 
-def make_meta():
-    data = b"\x00\x00\x01\x01\x04Room" + WALL + b"\x03"
-    for kind, address, serial, name in (
+def make_meta(*, standalone=False):
+    devices = [
         (1, HEAD, b"HEAD000001", b"Head"),
         (3, WALL, b"WALL000001", b"Wall"),
         (4, WINDOW, b"WIND000001", b"Window"),
-    ):
+    ]
+    if standalone:
+        devices.pop(1)
+    master = HEAD if standalone else WALL
+    data = b"\x00\x00\x01\x01\x04Room" + master + bytes((len(devices),))
+    for kind, address, serial, name in devices:
         data += bytes((kind,)) + address + serial + bytes((len(name),)) + name + b"\x01"
     return Message("M", "00,01," + base64.b64encode(data).decode())
 
@@ -75,10 +79,10 @@ def make_status():
 class FakeBridge:
     """Respond to reads and record the commands sent by the real client."""
 
-    def __init__(self):
+    def __init__(self, *, standalone=False):
         self.initial_messages = [
             Message("H", "CUBE000001,AAAAAA,0113,00000000,00000000,00,32"),
-            make_meta(),
+            make_meta(standalone=standalone),
             make_configuration(),
             make_wall_configuration(),
             make_status(),
@@ -191,6 +195,45 @@ class MaxCubeTest(unittest.TestCase):
 
         self.assertFalse(cube.set_mode(head, MAX_DEVICE_MODE_BOOST))
         self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_standalone_auto_tries_room_command_after_explicit_rejection(self):
+        bridge = FakeBridge(standalone=True)
+        bridge.command_statuses = ["1", "0"]
+        bridge.free_slots = "32"
+        with patch.object(commander, "Connection", bridge.connect):
+            cube = MaxCube("fake")
+            head = cube.device_by_rf(HEAD.hex().upper())
+            self.assertTrue(cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC))
+
+        self.assertEqual(bridge.sent, [
+            bytes.fromhex("000040000000ABCDEF0100"),
+            bytes.fromhex("000440000000ABCDEF0100"),
+        ])
+
+    def test_standalone_auto_only_retries_explicit_rejection_with_radio_capacity(self):
+        cases = (("0", "32", "01"), ("1", "00", "01"), ("1", "32", "FF"), (None, "32", "01"))
+        for reply, free_slots, duty_cycle in cases:
+            with self.subTest(reply=reply, free_slots=free_slots, duty_cycle=duty_cycle):
+                bridge = FakeBridge(standalone=True)
+                bridge.command_statuses = [reply]
+                bridge.free_slots = free_slots
+                bridge.duty_cycle = duty_cycle
+                with patch.object(commander, "Connection", bridge.connect):
+                    cube = MaxCube("fake")
+                    head = cube.device_by_rf(HEAD.hex().upper())
+                    if reply is None:
+                        with self.assertRaises(OSError):
+                            cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC)
+                    else:
+                        self.assertEqual(cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC), reply == "0")
+                self.assertEqual(bridge.sent, [bytes.fromhex("000040000000ABCDEF0100")])
+
+    def test_auto_does_not_try_group_command_for_multiple_thermostats(self):
+        cube = MaxCube("fake")
+        self.bridge.command_statuses = ["1"]
+        head = cube.device_by_rf(HEAD.hex().upper())
+        self.assertFalse(cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC))
+        self.assertEqual(self.bridge.sent, [bytes.fromhex("000040000000ABCDEF0100")])
 
     def test_unanswered_radio_write_is_never_replayed(self):
         cube = MaxCube("fake")

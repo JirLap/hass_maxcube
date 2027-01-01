@@ -376,15 +376,16 @@ class MaxCube(MaxDevice):
         """Set a temperature or mode on thermostats in the selected room."""
         if not (thermostat.is_thermostat() or thermostat.is_wallthermostat()):
             raise ValueError("Select a MAX! thermostat")
+        resume_programme = mode == MAX_DEVICE_MODE_AUTOMATIC and temperature is None
         if mode is None:
             mode = thermostat.mode
         if mode not in range(4):
             raise ValueError("The thermostat mode is unavailable")
         devices = self.temperature_command_targets(thermostat)
-        standalone_boost = (
-            mode == MAX_DEVICE_MODE_BOOST and temperature is None
-            and thermostat.is_thermostat() and len(devices) == 1
+        standalone_radiator = (
+            len(devices) == 1 and devices[0] is thermostat and thermostat.is_thermostat()
         )
+        standalone_boost = standalone_radiator and mode == MAX_DEVICE_MODE_BOOST and temperature is None
         if temperature is None:
             temperature = 0 if mode == MAX_DEVICE_MODE_AUTOMATIC else thermostat.target_temperature
         if (
@@ -403,20 +404,28 @@ class MaxCube(MaxDevice):
             target += encode_holiday_until(end, self._now()).hex()
 
         header = UNKNOWN + RF_FLAG_IS_DEVICE + CMD_SET_MODE + RF_NULL_ADDRESS
+        fallback = None
+        if standalone_boost:
+            # Mode-only Boost uses setpoint zero and no group ID.
+            fallback = header + thermostat.rf_address + "00" + to_hex(MAX_DEVICE_MODE_BOOST << 6)
+        elif standalone_radiator and resume_programme and thermostat.room_id:
+            room = self.room_by_id(thermostat.room_id)
+            if room is not None:
+                # MAX! Local resumes the programme with a room command, also for
+                # a room whose only thermostat is a radiator head.
+                group_header = UNKNOWN + RF_FLAG_IS_ROOM + CMD_SET_MODE + RF_NULL_ADDRESS
+                fallback = group_header + thermostat.rf_address + to_hex(room.id) + target
+
         for device in devices:
             command = header + device.rf_address + to_hex(device.room_id) + target
             try:
                 accepted = self._send_radio(command)
                 if (
-                    not accepted and standalone_boost and device is thermostat
+                    not accepted and fallback is not None and fallback != command
                     and self.duty_cycle is not None and self.duty_cycle < 100
                     and self.free_slots
                 ):
-                    # The directly addressed form has no group ID. Mode-only Boost
-                    # uses setpoint zero, as in FHEM's MAX/MAXLAN transport.
-                    direct_boost = header + device.rf_address + "00" + to_hex(MAX_DEVICE_MODE_BOOST << 6)
-                    if direct_boost != command:
-                        accepted = self._send_radio(direct_boost)
+                    accepted = self._send_radio(fallback)
             except (OSError, ValueError) as err:
                 raise OSError(f"{device.name}: delivery could not be confirmed") from err
             if not accepted:
