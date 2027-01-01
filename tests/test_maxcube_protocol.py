@@ -206,7 +206,7 @@ class MaxCubeTest(unittest.TestCase):
             self.assertTrue(cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC))
 
         self.assertEqual(bridge.sent, [
-            bytes.fromhex("000040000000ABCDEF0100"),
+            bytes.fromhex("000040000000ABCDEF0000"),
             bytes.fromhex("000440000000ABCDEF0100"),
         ])
 
@@ -226,7 +226,7 @@ class MaxCubeTest(unittest.TestCase):
                             cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC)
                     else:
                         self.assertEqual(cube.set_mode(head, MAX_DEVICE_MODE_AUTOMATIC), reply == "0")
-                self.assertEqual(bridge.sent, [bytes.fromhex("000040000000ABCDEF0100")])
+                self.assertEqual(bridge.sent, [bytes.fromhex("000040000000ABCDEF0000")])
 
     def test_auto_does_not_try_group_command_for_multiple_thermostats(self):
         cube = MaxCube("fake")

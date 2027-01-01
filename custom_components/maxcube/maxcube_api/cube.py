@@ -404,11 +404,12 @@ class MaxCube(MaxDevice):
             target += encode_holiday_until(end, self._now()).hex()
 
         header = UNKNOWN + RF_FLAG_IS_DEVICE + CMD_SET_MODE + RF_NULL_ADDRESS
+        direct_auto = standalone_radiator and resume_programme
         fallback = None
         if standalone_boost:
             # Mode-only Boost uses setpoint zero and no group ID.
             fallback = header + thermostat.rf_address + "00" + to_hex(MAX_DEVICE_MODE_BOOST << 6)
-        elif standalone_radiator and resume_programme and thermostat.room_id:
+        elif direct_auto and thermostat.room_id:
             room = self.room_by_id(thermostat.room_id)
             if room is not None:
                 # MAX! Local resumes the programme with a room command, also for
@@ -417,7 +418,9 @@ class MaxCube(MaxDevice):
                 fallback = group_header + thermostat.rf_address + to_hex(room.id) + target
 
         for device in devices:
-            command = header + device.rf_address + to_hex(device.room_id) + target
+            # MAX! Local omits the group ID when targeting an individual device.
+            group_id = "00" if direct_auto else to_hex(device.room_id)
+            command = header + device.rf_address + group_id + target
             try:
                 accepted = self._send_radio(command)
                 if (
